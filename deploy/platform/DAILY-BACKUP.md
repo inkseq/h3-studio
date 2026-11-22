@@ -30,7 +30,7 @@ again. The service runs the normal `daily` mode, with its verified local-retenti
 pass (owner 2026-11-02; the recovery window's `--daily-preserve` remains for manual
 use and skips that pass). Any unfinished
 prior intent blocks future prefixes until the original remote reconciliation
-workflow resolves it. Do not delete intents or rerun a copy with a new prefix to
+workflow resolves it, or until a reviewed root attestation records it as failed. Do not delete intents or rerun a copy with a new prefix to
 hide an unknown write. This file tracks backup operation outcomes, not tasks,
 GPU costs or business ownership. No application accounting is changed.
 
@@ -54,6 +54,36 @@ up to 120 minutes (60-minute capture, 15-minute handoff, 30-minute transfer,
 10-minute validation headroom); individual SDK
 calls and child processes are bounded. An uncertain process/write preserves its
 container and intent, with a fixed nonzero service result. No automatic restart.
+A finished transfer or retention transport container is removed once its outcome
+is recorded (completed day, or verified retention reconciliation). Stopped
+containers pin their release image, so one left per day kept every day's image on
+disk (#1335).
+
+### Failed upload acknowledgement (#1335)
+
+A day whose upload stopped partway can be acknowledged as failed. Snapshot and
+handoff must have returned, and the transfer phase ended unknown. The transport
+must have left only its `intent.json` and an `uncertain.json` with phase
+`reconcile_exact_prefix_no_replay` and a write-may-have-happened code.
+
+`business_backup_ack.py --transfer --day YYYY-MM-DD` with the six pins works in
+two steps:
+
+- **Plan** is read-only. It checks the exact evidence, the approved image, and
+  that no live transport or running service exists. A failed run's stopped
+  transport is recorded, never required to be removed.
+- **Execute** lists every version under the original prefix through the
+  isolated backup role. It refuses if `complete.json` exists, because a whole
+  copy must be reconciled, never called failed. It then runs the timer's full
+  rule and writes `failed-transfer-reconciled.json` (0600) exactly once.
+
+The attestation lets later days run. It never writes `completed.json`, keeps
+every partial object, and never authorizes a replay of that prefix.
+
+It stays valid only while that day's original evidence is byte-identical. That
+includes `snapshot/` and `output/transfer/`, which are therefore kept. Changing
+or removing them makes the timer refuse again. Retention never selects such a
+day, because it has no completion.
 
 The retention pass uses the same exclusive release lock and current independently
 approved image. The existing read-only reconciliation transport reads the exact

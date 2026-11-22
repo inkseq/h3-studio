@@ -379,12 +379,172 @@ def reconciled_capture_v2(prior, day, config, value):
     return True
 
 
+FAILED_TRANSFER_ACK = 'failed-transfer-reconciled.json'
+TRANSFER_FILES = ('intent.json', 'target.json', 'phase-snapshot-started.json', 'phase-snapshot-returned.json',
+    'phase-handoff-started.json', 'phase-handoff-returned.json', 'phase-transfer-started.json',
+    'phase-transfer-unknown.json')
+TRANSPORT_FILES = ('intent.json', 'uncertain.json')
+TRANSPORT_UIDS = frozenset({0, 10001})  # Root, or the transport user that run() hands these to.
+# Codes copy_backup records when a write may have happened; anything else is not an ordinary partial upload.
+UNCERTAIN_CODES = frozenset({'backup_readback_unconfirmed', 'backup_write_receipt_unconfirmed',
+    'backup_copy_requires_reconciliation'})
+STOPPED_TRANSPORT_FIELDS = frozenset({'name', 'exit_code', 'finished_at'})
+
+
+def transport_directory(path):
+    """A real directory owned by root or the transport user, writable by no one else."""
+    info = Path(path).lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid in TRANSPORT_UIDS and not info.st_mode & 0o022,
+            'backup_path_unprotected')
+    return path
+
+
+def evidence_bytes(path, *, root_owned=True, maximum=65536):
+    """Bounded no-follow read of one original JSON file, refused if it changes underneath."""
+    if root_owned:
+        protected(path)
+    before = path.lstat()
+    require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size <= maximum
+            and (before.st_uid in TRANSPORT_UIDS) and not before.st_mode & 0o022, 'backup_json_oversize')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        require(identity(os.fstat(stream.fileno())) == identity(before), 'backup_capture_evidence_changed')
+        raw = stream.read(maximum + 1)
+        require(len(raw) <= maximum and identity(os.fstat(stream.fileno())) == identity(before)
+                and identity(path.lstat()) == identity(before), 'backup_capture_evidence_changed')
+    return raw
+
+
+def transfer_evidence(prior, config, *, acknowledged=False):
+    """An upload whose outcome was never recorded (#1335).
+
+    Snapshot and handoff returned, the transfer phase ended unknown, and the
+    transport left only its own intent and an uncertainty record whose code
+    says a write may have happened: no receipt and no completion. Any other
+    shape is refused. The transport's operation id is its own, distinct from
+    the daily nonce; it is bound through the exact target and format instead.
+    """
+    protected(prior, True)
+    require(stat.S_IMODE(prior.stat().st_mode) == 0o700, 'backup_operation_not_private')
+    names = set(TRANSFER_FILES) | {'snapshot', 'output'}
+    require({p.name for p in prior.iterdir()} == names | ({FAILED_TRANSFER_ACK} if acknowledged else set()),
+            'backup_transfer_inventory_refused')
+    transfer = prior/'output'/'transfer'
+    for path in (prior/'snapshot', prior/'output', transfer):
+        transport_directory(path)
+    require({p.name for p in (prior/'output').iterdir()} == {'transfer'}
+            and {p.name for p in transfer.iterdir()} == set(TRANSPORT_FILES), 'backup_transfer_inventory_refused')
+    evidence, values = {}, {}
+    for name in TRANSFER_FILES:
+        raw = evidence_bytes(prior/name)
+        values[name], evidence[name] = unique_json(raw), hashlib.sha256(raw).hexdigest()
+    for name in TRANSPORT_FILES:
+        # The transport intent lists every file (~470 KB for 2,500 objects); same
+        # bound as retention's read of this file.
+        raw = evidence_bytes(transfer/name, root_owned=False, maximum=MAX_RETENTION_JSON)
+        key = 'output/transfer/'+name
+        values[key], evidence[key] = unique_json(raw), hashlib.sha256(raw).hexdigest()
+    intent = values['intent.json']
+    require(type(intent) is dict and set(intent) == {'version','day','commit','image','operation_id','automatic_retry'}
+            and type(intent['version']) is int and intent['version'] in (1,2,3)
+            and intent['day'] == prior.name and intent['automatic_retry'] is False
+            and type(intent['operation_id']) is str and UUID4.fullmatch(intent['operation_id'])
+            and type(intent['commit']) is str and re.fullmatch('[0-9a-f]{40}', intent['commit'])
+            and type(intent['image']) is str and re.fullmatch('sha256:[0-9a-f]{64}', intent['image']),
+            'backup_capture_intent_invalid')
+    target = values['target.json']
+    require(config is not None and target == {**config['target'],
+            'prefix': 'business-backups/'+intent['operation_id']}, 'backup_transfer_target_refused')
+    transport = values['output/transfer/intent.json']
+    require(type(transport) is dict and transport.get('phase') == 'before_remote_write'
+            and transport.get('format') == 'sixnine-private-backup-copy-v'+str(intent['version'])
+            and transport.get('target') == target
+            and type(transport.get('operation_id')) is str and UUID4.fullmatch(transport['operation_id'])
+            and type(transport.get('files')) is list, 'backup_transfer_intent_mismatch')
+    uncertain = values['output/transfer/uncertain.json']
+    require(type(uncertain) is dict and set(uncertain) == {'phase','code'}
+            and uncertain['phase'] == 'reconcile_exact_prefix_no_replay'
+            and uncertain['code'] in UNCERTAIN_CODES, 'backup_transfer_uncertainty_refused')
+    stamps = []
+    for name in TRANSFER_FILES[2:]:
+        _, step, outcome = name[:-len('.json')].split('-')
+        value = values[name]
+        fields = {'version','phase','observed_at','automatic_retry'} | ({'code'} if outcome == 'unknown' else set())
+        require(type(value) is dict and set(value) == fields and type(value['version']) is int
+                and value['version'] == 1 and value['phase'] == step and value['automatic_retry'] is False,
+                'backup_transfer_phase_invalid')
+        if outcome == 'unknown':
+            require(value['code'] in DIAGNOSTIC_CODES | {'backup_phase_timeout_outcome_unknown','backup_failed_or_unknown'},
+                    'backup_transfer_phase_invalid')
+        stamps.append(capture_timestamp(value['observed_at']))
+    require(stamps == sorted(stamps) and stamps[-1] <= datetime.now(timezone.utc)
+            and stamps[0].date().isoformat() == prior.name, 'backup_capture_time_invalid')
+    return intent, evidence, stamps[-1]
+
+
+def validate_failed_transfer(prior, day, config, value, *, acknowledged=True):
+    """The full v3 attestation rule; the ack tool runs it before its one-time write."""
+    require(datetime.strptime(day, '%Y-%m-%d').date().isoformat() == day and day > prior.name,
+            'backup_failed_capture_day_refused')
+    require(config is not None and config.get('environment') == 'production'
+            and config.get('instance_id') == HOSTS['production']
+            and config.get('target', {}).get('bucket') == 'sixnine-business-backup-829135631045-ap-southeast-1',
+            'backup_failed_capture_host_refused')
+    intent, evidence, failed_at = transfer_evidence(prior, config, acknowledged=acknowledged)
+    fields = {'version','state','day','operation_id','evidence','bucket','prefix','versions','delete_markers',
+        'completion_present','listing_started_at','checked_at','acknowledged_at','listing_complete','release','image',
+        'config_sha256','release_state_sha256','helper_sha256','operator_sha256','stopped_transports',
+        'no_writer_or_transport','partials_preserved','automatic_retry'}
+    require(type(value) is dict and set(value) == fields and type(value['version']) is int and value['version'] == 3
+            and value['state'] == 'failed_transfer_reconciled_not_completed'
+            and value['day'] == prior.name and value['operation_id'] == intent['operation_id']
+            and value['evidence'] == evidence and value['bucket'] == config['target']['bucket']
+            and value['prefix'] == 'business-backups/'+intent['operation_id']+'/'
+            and type(value['versions']) is int and value['versions'] >= 0
+            and type(value['delete_markers']) is int and value['delete_markers'] == 0
+            and value['completion_present'] is False
+            and all(value[k] is True for k in ('listing_complete','no_writer_or_transport','partials_preserved'))
+            and value['automatic_retry'] is False, 'backup_failed_transfer_ack_invalid')
+    require(type(value['release']) is str and re.fullmatch('[0-9a-f]{40}', value['release'])
+            and type(value['image']) is str and re.fullmatch('sha256:[0-9a-f]{64}', value['image'])
+            and all(type(value[k]) is str and re.fullmatch('[0-9a-f]{64}', value[k])
+                    for k in ('config_sha256','release_state_sha256','helper_sha256','operator_sha256')),
+            'backup_failed_capture_pin_invalid')
+    started, checked, adopted = (capture_timestamp(value[k]) for k in ('listing_started_at','checked_at','acknowledged_at'))
+    require(failed_at <= started <= checked <= adopted <= datetime.now(timezone.utc)
+            and (adopted-started).total_seconds() <= 300, 'backup_failed_capture_time_invalid')
+    stopped = value['stopped_transports']
+    require(type(stopped) is list and len(stopped) <= 8 and all(
+        type(item) is dict and set(item) == STOPPED_TRANSPORT_FIELDS
+        and type(item['name']) is str and intent['operation_id'] in item['name']
+        and type(item['exit_code']) is int and type(item['finished_at']) is str
+        and capture_timestamp(item['finished_at']) <= started for item in stopped),
+        'backup_failed_transfer_ack_invalid')
+    return True
+
+
+def reconciled_failed_transfer(prior, day, config):
+    """Read a separately adopted root attestation of a failed upload; never create one.
+
+    It records that this day's upload is not complete in the bucket (no
+    completion object), keeps every partial object, and lets later days run.
+    It is never a completed copy and never authorizes a replay. It stays valid
+    only while the day's original evidence is unchanged.
+    """
+    ack = prior/FAILED_TRANSFER_ACK
+    if not ack.exists() and not ack.is_symlink():
+        return False
+    require(stat.S_IMODE(protected(ack).stat().st_mode) == 0o600, 'backup_capture_ack_not_private')
+    return validate_failed_transfer(prior, day, config, read(ack))
+
+
 def check_history(directory, day, config=None):
     """No new prefix while any earlier upload outcome remains uncertain."""
     for prior in directory.glob('????-??-??'):
         protected(prior, True)
         need = prior/'completed.json'
-        if not need.exists() and reconciled_failed_capture(prior, day, config):
+        if not need.exists() and (reconciled_failed_capture(prior, day, config)
+                                  or reconciled_failed_transfer(prior, day, config)):
             continue
         require(need.exists(), 'backup_prior_outcome_requires_reconciliation')
         value = read(need)
@@ -530,7 +690,8 @@ def retention_inventory(item):
 def retention_remote(item, image, evidence):
     original = retention_inventory(item)
     output = evidence/'output'; new_directory(output); os.chown(output,10001,10001)
-    docker(transport(image,'inkseq-backup-retention-'+str(uuid.uuid4()),[
+    name = 'inkseq-backup-retention-'+str(uuid.uuid4())
+    docker(transport(image,name,[
         (item['operation']/'target.json','/target.json',True),
         (item['operation']/'receipt.json','/receipt.json',True),
         (item['operation']/'output'/'transfer','/receipts',True), (output,'/output',False)],
@@ -552,6 +713,7 @@ def retention_remote(item, image, evidence):
         and [{k:v for k,v in entry.items() if k!='version_id'} for entry in inventory] == original['value']['files'],
         'backup_retention_remote_inventory')
     item['remote_report_sha256'] = report['sha256']
+    remove_finished(name)
 
 
 def snapshot_scope(path):
@@ -729,6 +891,19 @@ def retain_backups(cfg, image, *, apply=False):
     return {**result,'evidence':str(evidence)}
 
 
+def remove_finished(name):
+    """Remove a transport container whose outcome is already recorded.
+
+    Stopped containers pin their image, so leaving one per day kept every
+    day's release image on disk. Failed or unknown runs never reach this and
+    keep their container as evidence.
+    """
+    try:
+        docker(['rm', name], timeout=60)
+    except Exception:
+        pass  # Cleanup never changes a recorded backup outcome.
+
+
 def retention_after_success(cfg, image):
     try: return retain_backups(cfg,image,apply=True)
     except Exception: return {'state':'backup_retention_deferred','automatic_retry':False}
@@ -808,6 +983,7 @@ def run(mode="daily"):
             'completion_sha256': receipt['completion_sha256'], 'completion_version_id': receipt['completion_version_id'],
             'receipt_sha256': hashlib.sha256((operation/'receipt.json').read_bytes()).hexdigest(),
             'restore_verified': False, **coverage(receipt)})
+        remove_finished(name)
         return finish_daily(operation,{'state':'copied_not_restored','day':day,**coverage(receipt)},cfg,image,
             preserve=mode == 'daily-preserve')
     finally:
