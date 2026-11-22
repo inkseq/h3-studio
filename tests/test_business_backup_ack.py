@@ -450,7 +450,14 @@ class GenericCaptureTests(unittest.TestCase):
     sys.platform == 'win32', 'Unix ownership/open flags; exercised by Linux CI'
 )
 class FailedTransferTests(unittest.TestCase):
-    """#1335: an upload that stopped partway, with no completion object."""
+    """#1335: an upload that stopped partway, with no completion object.
+
+    The transport files mirror what copy_backup really writes: its own
+    operation id, the exact target, and an uncertainty record.
+    """
+
+    NONCE = '8e51de50-8b9d-4338-beda-c02b94d06aca'
+    TRANSPORT = 'ffc0f680-6f19-4f9a-a432-f8102c147d1b'
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -458,7 +465,6 @@ class FailedTransferTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.prior = self.root / '2030-01-02'
         self.prior.mkdir(mode=0o700)
-        nonce = '8e51de50-8b9d-4338-beda-c02b94d06aca'
         self.cfg = {
             'environment': 'production',
             'instance_id': h.HOSTS['production'],
@@ -466,6 +472,8 @@ class FailedTransferTests(unittest.TestCase):
                 'account_id': '829135631045',
                 'region': 'ap-southeast-1',
                 'bucket': 'sixnine-business-backup-829135631045-ap-southeast-1',
+                'kms_key_arn': 'arn:aws:kms:ap-southeast-1:829135631045:key/x',
+                'role_arn': 'arn:aws:iam::829135631045:role/backup',
             },
         }
         self.expected = {
@@ -486,19 +494,15 @@ class FailedTransferTests(unittest.TestCase):
             'day': self.prior.name,
             'commit': 'd' * 40,
             'image': 'sha256:' + 'e' * 64,
-            'operation_id': nonce,
+            'operation_id': self.NONCE,
             'automatic_retry': False,
         }
+        self.target = {**self.cfg['target'], 'prefix': 'business-backups/' + self.NONCE}
         self.write('intent.json', self.intent)
-        self.write(
-            'target.json',
-            {**self.cfg['target'], 'prefix': 'business-backups/' + nonce},
-        )
+        self.write('target.json', self.target)
         minute = 30
         for step in ('snapshot', 'handoff', 'transfer'):
-            for outcome in ('started', 'returned'):
-                if step == 'transfer' and outcome == 'returned':
-                    outcome = 'unknown'
+            for outcome in ('started', 'unknown' if step == 'transfer' else 'returned'):
                 value = {
                     'version': 1,
                     'phase': step,
@@ -509,16 +513,30 @@ class FailedTransferTests(unittest.TestCase):
                     value['code'] = 'backup_docker_failed_or_unknown'
                 self.write('phase-%s-%s.json' % (step, outcome), value)
                 minute += 1
-        (self.prior / 'snapshot').mkdir(mode=0o700)
+        (self.prior / 'snapshot').mkdir(mode=0o500)
+        self.addCleanup((self.prior / 'snapshot').chmod, 0o700)
         transfer = self.prior / 'output' / 'transfer'
         transfer.mkdir(parents=True, mode=0o700)
-        (transfer / 'intent.json').write_text(
-            json.dumps({'operation_id': nonce, 'files': []})
+        self.transport_intent = {
+            'format': 'sixnine-private-backup-copy-v3',
+            'operation_id': self.TRANSPORT,
+            'phase': 'before_remote_write',
+            'target': self.target,
+            'files': [],
+            'objects': 404,
+            'bytes': 1,
+        }
+        self.write('output/transfer/intent.json', self.transport_intent)
+        self.write(
+            'output/transfer/uncertain.json',
+            {
+                'phase': 'reconcile_exact_prefix_no_replay',
+                'code': 'backup_readback_unconfirmed',
+            },
         )
-        (transfer / 'uncertain.json').write_text(json.dumps({'state': 'uncertain'}))
         self.listing = {
             'bucket': self.cfg['target']['bucket'],
-            'prefix': 'business-backups/' + nonce + '/',
+            'prefix': 'business-backups/' + self.NONCE + '/',
             'versions': 404,
             'delete_markers': 0,
             'completion_present': False,
@@ -530,6 +548,8 @@ class FailedTransferTests(unittest.TestCase):
         for patch in (
             mock.patch.object(h, 'protected', side_effect=self.safe_path),
             mock.patch.object(h, 'datetime', wraps=h.datetime),
+            # The fixture owner stands in for the transport user (10001).
+            mock.patch.object(h, 'TRANSPORT_UIDS', frozenset({0, os.getuid()})),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -557,20 +577,22 @@ class FailedTransferTests(unittest.TestCase):
             if p.is_file()
         }
 
-    def value(self):
+    def value(self, **changes):
         _, evidence, _ = h.transfer_evidence(self.prior, self.cfg)
         return {
             'version': 3,
             'state': 'failed_transfer_reconciled_not_completed',
             'day': self.prior.name,
-            'operation_id': self.intent['operation_id'],
+            'operation_id': self.NONCE,
             'evidence': evidence,
             **self.listing,
             **self.expected,
             'acknowledged_at': '2030-01-02T17:01:00Z',
+            'stopped_transports': [],
             'no_writer_or_transport': True,
             'partials_preserved': True,
             'automatic_retry': False,
+            **changes,
         }
 
     def install(self, value=None):
@@ -605,7 +627,7 @@ class FailedTransferTests(unittest.TestCase):
             ('listing_complete', False),
             ('prefix', 'business-backups/other/'),
             ('bucket', 'other'),
-            ('operation_id', 'other'),
+            ('operation_id', self.TRANSPORT),
             ('day', '2030-01-01'),
             ('evidence', {}),
             ('partials_preserved', False),
@@ -614,29 +636,106 @@ class FailedTransferTests(unittest.TestCase):
             ('release', 'main'),
             ('listing_started_at', '2030-01-02T16:30:00Z'),
             ('acknowledged_at', '2030-01-02T17:06:00Z'),
+            ('stopped_transports', [{'name': 'x', 'exit_code': 1}]),
+            (
+                'stopped_transports',
+                [
+                    {
+                        'name': 'inkseq-backup-transfer-' + self.NONCE,
+                        'exit_code': 1,
+                        'finished_at': '2030-01-02T17:00:30+00:00',
+                    }
+                ],
+            ),
         ]:
             with self.subTest(field=field), self.assertRaises((ValueError, TypeError)):
                 self.install({**good, field: bad})
                 self.check()
             (self.prior / h.FAILED_TRANSFER_ACK).unlink()
+        self.install(
+            {
+                **good,
+                'stopped_transports': [
+                    {
+                        'name': 'inkseq-backup-transfer-' + self.NONCE,
+                        'exit_code': 1,
+                        'finished_at': '2030-01-02T16:34:59+00:00',
+                    }
+                ],
+            }
+        )
+        self.assertFalse(self.check())
+
+    def test_ack_must_be_private(self):
+        self.install()
+        (self.prior / h.FAILED_TRANSFER_ACK).chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'not_private'):
+            self.check()
 
     def test_only_the_exact_failed_upload_shape_qualifies(self):
-        self.install()
         for name in ('receipt.json', 'completed.json', 'phase-transfer-returned.json'):
             with self.subTest(name=name):
                 self.write(name, {})
                 with self.assertRaises(ValueError):
-                    self.check()
+                    h.transfer_evidence(self.prior, self.cfg)
                 (self.prior / name).unlink()
         extra = self.prior / 'output' / 'transfer' / 'completion.json'
         extra.write_text('{}')
         with self.assertRaises(ValueError):
-            self.check()
+            h.transfer_evidence(self.prior, self.cfg)
         extra.unlink()
-        intent = self.prior / 'output' / 'transfer' / 'intent.json'
-        intent.write_text(json.dumps({'operation_id': 'other', 'files': []}))
-        with self.assertRaises(ValueError):
-            self.check()
+        h.transfer_evidence(self.prior, self.cfg)
+
+    def test_transport_records_bind_by_target_format_and_uncertainty(self):
+        for changes in (
+            {'target': {**self.target, 'prefix': 'business-backups/other'}},
+            {'format': 'sixnine-private-backup-copy-v2'},
+            {'phase': 'copy_complete'},
+            {'operation_id': 'not-a-uuid'},
+        ):
+            with self.subTest(changes=changes):
+                self.write(
+                    'output/transfer/intent.json', {**self.transport_intent, **changes}
+                )
+                with self.assertRaisesRegex(ValueError, 'intent_mismatch'):
+                    h.transfer_evidence(self.prior, self.cfg)
+        self.write('output/transfer/intent.json', self.transport_intent)
+        for uncertain in (
+            {
+                'phase': 'reconcile_exact_prefix_no_replay',
+                'code': 'backup_object_already_exists',
+            },
+            {'phase': 'other', 'code': 'backup_readback_unconfirmed'},
+            {
+                'phase': 'reconcile_exact_prefix_no_replay',
+                'code': 'backup_readback_unconfirmed',
+                'extra': 1,
+            },
+        ):
+            with self.subTest(uncertain=uncertain):
+                self.write('output/transfer/uncertain.json', uncertain)
+                with self.assertRaisesRegex(ValueError, 'uncertainty_refused'):
+                    h.transfer_evidence(self.prior, self.cfg)
+
+    def test_phase_order_and_day_are_checked(self):
+        late = json.loads((self.prior / 'phase-snapshot-started.json').read_text())
+        self.write(
+            'phase-snapshot-started.json',
+            {**late, 'observed_at': '2030-01-02T16:59:00Z'},
+        )
+        with self.assertRaisesRegex(ValueError, 'time_invalid'):
+            h.transfer_evidence(self.prior, self.cfg)
+        self.write(
+            'phase-snapshot-started.json',
+            {**late, 'observed_at': '2030-01-01T16:29:00Z'},
+        )
+        with self.assertRaisesRegex(ValueError, 'time_invalid'):
+            h.transfer_evidence(self.prior, self.cfg)
+
+    def test_directories_owned_by_anyone_else_are_refused(self):
+        with mock.patch.object(h, 'TRANSPORT_UIDS', frozenset({0})):
+            with self.assertRaisesRegex(ValueError, 'unprotected'):
+                h.transfer_evidence(self.prior, self.cfg)
 
     def test_a_capture_failure_or_other_host_cannot_use_it(self):
         self.install()
@@ -656,7 +755,7 @@ class FailedTransferTests(unittest.TestCase):
         before = self.files()
         with (
             mock.patch.object(
-                ack, 'qualify_transfer', return_value=(self.cfg, original)
+                ack, 'qualify_transfer', return_value=(self.cfg, original, [])
             ) as qualify,
             mock.patch.object(
                 ack, 'transfer_listing', return_value=self.listing
@@ -681,11 +780,25 @@ class FailedTransferTests(unittest.TestCase):
                 ack.adopt_transfer(self.prior, self.expected, execute=True)
         self.assertFalse(self.check())
 
+    def test_whole_rule_runs_before_the_one_time_write(self):
+        original = h.transfer_evidence(self.prior, self.cfg)
+        # Only the full rule refuses a non-production host; evidence checks alone pass.
+        other = {**self.cfg, 'environment': 'staging'}
+        with (
+            mock.patch.object(
+                ack, 'qualify_transfer', return_value=(other, original, [])
+            ),
+            mock.patch.object(ack, 'transfer_listing', return_value=self.listing),
+        ):
+            with self.assertRaises(ValueError):
+                ack.adopt_transfer(self.prior, self.expected, execute=True)
+        self.assertFalse((self.prior / h.FAILED_TRANSFER_ACK).exists())
+
     def test_a_completion_object_or_stale_listing_never_writes(self):
         original = h.transfer_evidence(self.prior, self.cfg)
         with (
             mock.patch.object(
-                ack, 'qualify_transfer', return_value=(self.cfg, original)
+                ack, 'qualify_transfer', return_value=(self.cfg, original, [])
             ),
             mock.patch.object(
                 h,
@@ -697,7 +810,7 @@ class FailedTransferTests(unittest.TestCase):
                 ack.adopt_transfer(self.prior, self.expected, execute=True)
         with (
             mock.patch.object(
-                ack, 'qualify_transfer', return_value=(self.cfg, original)
+                ack, 'qualify_transfer', return_value=(self.cfg, original, [])
             ),
             mock.patch.object(
                 ack,
@@ -711,6 +824,61 @@ class FailedTransferTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'stale'):
                 ack.adopt_transfer(self.prior, self.expected, execute=True)
         self.assertFalse((self.prior / h.FAILED_TRANSFER_ACK).exists())
+
+    def test_writer_guard_records_stopped_transports_and_refuses_live_ones(self):
+        name = 'inkseq-backup-transfer-' + self.NONCE
+        service = mock.Mock(returncode=0, stdout='failed\n')
+
+        def docker(states):
+            def run(args, **kwargs):
+                if args[:2] == ['ps', '-a']:
+                    return name + '\nunrelated\n'
+                return json.dumps(states)
+
+            return run
+
+        exited = {
+            'Status': 'exited',
+            'Running': False,
+            'ExitCode': 1,
+            'FinishedAt': '2030-01-02T16:34:59Z',
+        }
+        with (
+            mock.patch.object(h, 'docker', side_effect=docker(exited)),
+            mock.patch.object(ack.subprocess, 'run', return_value=service),
+        ):
+            self.assertEqual(
+                ack.no_writer(self.NONCE),
+                [
+                    {
+                        'name': name,
+                        'exit_code': 1,
+                        'finished_at': '2030-01-02T16:34:59+00:00',
+                    }
+                ],
+            )
+        for live in (
+            {**exited, 'Status': 'running', 'Running': True},
+            {**exited, 'Status': 'created'},
+            {**exited, 'Status': 'paused'},
+        ):
+            with (
+                self.subTest(live=live['Status']),
+                mock.patch.object(h, 'docker', side_effect=docker(live)),
+                mock.patch.object(ack.subprocess, 'run', return_value=service),
+                self.assertRaisesRegex(ValueError, 'container_evidence'),
+            ):
+                ack.no_writer(self.NONCE)
+        with (
+            mock.patch.object(h, 'docker', side_effect=docker(exited)),
+            mock.patch.object(
+                ack.subprocess,
+                'run',
+                return_value=mock.Mock(returncode=0, stdout='active\n'),
+            ),
+            self.assertRaisesRegex(ValueError, 'service_active'),
+        ):
+            ack.no_writer(self.NONCE)
 
 
 if __name__ == '__main__':

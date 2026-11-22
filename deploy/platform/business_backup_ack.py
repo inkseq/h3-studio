@@ -183,13 +183,27 @@ def validate_candidate(prior, cfg, value):
 
 
 def no_writer(nonce):
-    """No transport for this operation and no running backup service."""
-    names = h.docker(['ps','-a','--format','{{.Names}}']).splitlines()
-    h.require(not any(nonce in n and 'backup' in n for n in names), 'backup_ack_container_evidence')
+    """No live transport for this operation and no running backup service.
+
+    A failed run's stopped transport is evidence: it is accepted and recorded,
+    never required to be removed. Anything not stopped is refused.
+    """
+    names = [n for n in h.docker(['ps','-a','--format','{{.Names}}']).splitlines()
+             if nonce in n and 'backup' in n]
+    h.require(len(names) <= 8, 'backup_ack_container_evidence')
+    stopped = []
+    for name in sorted(names):
+        state = json.loads(h.docker(['inspect','--format','{{json .State}}',name]))
+        h.require(type(state) is dict and state.get('Status') in ('exited','dead')
+                  and state.get('Running') is False and type(state.get('ExitCode')) is int
+                  and type(state.get('FinishedAt')) is str, 'backup_ack_container_evidence')
+        stopped.append({'name':name,'exit_code':state['ExitCode'],
+                        'finished_at':state['FinishedAt'].replace('Z','+00:00')})
     service = subprocess.run(['/usr/bin/systemctl','show','inkseq-business-backup.service',
                               '-p','ActiveState','--value'],env=h.ENV,capture_output=True,text=True,timeout=30)
     h.require(service.returncode == 0 and service.stdout.strip() in ('inactive','failed'),
               'backup_ack_service_active')
+    return stopped
 
 
 def qualify_transfer(prior, expected):
@@ -204,8 +218,8 @@ def qualify_transfer(prior, expected):
     manifest = release.manifest(directory,expected['release'])
     h.approved_image(release,directory,manifest,expected['release'],pinned_image=expected['image'])
     original = h.transfer_evidence(prior, cfg)
-    no_writer(original[0]['operation_id'])
-    return cfg, original
+    stopped = no_writer(original[0]['operation_id'])
+    return cfg, original, stopped
 
 
 def transfer_listing(cfg, nonce, image):
@@ -230,24 +244,26 @@ def transfer_listing(cfg, nonce, image):
 
 def adopt_transfer(prior, expected, *, execute=False):
     """Caller owns the exclusive release lock. Plan never lists S3 or writes."""
-    cfg, original = qualify_transfer(prior, expected)
+    cfg, original, stopped = qualify_transfer(prior, expected)
     intent, evidence, _ = original
     if not execute:
         return {'state':'qualified_only','day':prior.name,'operation_id':intent['operation_id'],
                 'evidence':evidence,'automatic_retry':False}
     listing = transfer_listing(cfg,intent['operation_id'],expected['image'])
-    h.require(qualify_transfer(prior, expected) == (cfg, original), 'backup_ack_qualification_changed')
+    h.require(qualify_transfer(prior, expected) == (cfg, original, stopped), 'backup_ack_qualification_changed')
     value = {'version':3,'state':'failed_transfer_reconciled_not_completed','day':prior.name,
         'operation_id':intent['operation_id'],'evidence':evidence,**listing,**expected,
-        'acknowledged_at':h.datetime.now(h.timezone.utc).isoformat(),
+        'acknowledged_at':h.datetime.now(h.timezone.utc).isoformat(),'stopped_transports':stopped,
         'no_writer_or_transport':True,'partials_preserved':True,'automatic_retry':False}
     _, current, failure = h.transfer_evidence(prior, cfg)
     start, checked, adopted = (h.capture_timestamp(value[k]) for k in ('listing_started_at','checked_at','acknowledged_at'))
     h.require(value['evidence'] == current and failure <= start <= checked <= adopted
               and (adopted-start).total_seconds() <= 300, 'backup_ack_listing_stale')
+    future = (h.datetime.strptime(prior.name,'%Y-%m-%d')+timedelta(days=1)).date().isoformat()
+    # The timer's whole rule, before the one-time exclusive write (never after).
+    h.validate_failed_transfer(prior, future, cfg, value, acknowledged=False)
     h.record(prior/h.FAILED_TRANSFER_ACK,value)
     h.require(h.read(prior/h.FAILED_TRANSFER_ACK) == value, 'backup_ack_readback_changed')
-    future = (h.datetime.strptime(prior.name,'%Y-%m-%d')+timedelta(days=1)).date().isoformat()
     h.reconciled_failed_transfer(prior,future,cfg)
     return {'state':value['state'],'day':prior.name,'operation_id':intent['operation_id'],
             'versions':value['versions'],'ack_sha256':digest(prior/h.FAILED_TRANSFER_ACK),
