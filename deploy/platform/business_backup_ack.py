@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Root-only capture-failure acknowledgment. Never invoked by the daily timer.
+"""Root-only capture- or upload-failure acknowledgment. Never invoked by the daily timer.
 
 Plan is read-only. Execute repeats qualification under release.lock, reads the
 original S3 prefix, then exclusively writes one acknowledgment. Unknown write
@@ -47,6 +47,30 @@ for p in c.get_paginator('list_object_versions').paginate(Bucket=t.bucket,Prefix
 if pages<1 or last is not False:raise ValueError('listing_incomplete')
 print(json.dumps({'bucket':t.bucket,'prefix':t.prefix+'/', 'versions':0,'delete_markers':0,
  'listing_complete':True,'listing_started_at':started,'checked_at':datetime.now(timezone.utc).isoformat()}))
+c.close()
+"""
+
+# A failed upload (#1335): count every version under the original prefix and
+# report whether its completion object exists. Reads only; partials are kept.
+LIST_TRANSFER = """import json,sys
+from datetime import datetime,timezone
+from studio_platform.backup_remote import BackupTarget
+from studio_platform.backup_remote_cli import aws_client
+t=BackupTarget(**json.loads(sys.argv[1]))
+c=aws_client(t,instance_role_only=True)
+started=datetime.now(timezone.utc).isoformat()
+pages=0;last=None;versions=0;markers=0;complete=False
+for p in c.get_paginator('list_object_versions').paginate(Bucket=t.bucket,Prefix=t.prefix+'/',ExpectedBucketOwner=t.account_id):
+ if type(p.get('IsTruncated')) is not bool:raise ValueError('listing_incomplete')
+ for v in p.get('Versions') or []:
+  versions+=1
+  if v.get('Key')==t.prefix+'/complete.json':complete=True
+ markers+=len(p.get('DeleteMarkers') or [])
+ pages+=1;last=p['IsTruncated']
+if pages<1 or last is not False:raise ValueError('listing_incomplete')
+print(json.dumps({'bucket':t.bucket,'prefix':t.prefix+'/','versions':versions,'delete_markers':markers,
+ 'completion_present':complete,'listing_complete':True,'listing_started_at':started,
+ 'checked_at':datetime.now(timezone.utc).isoformat()}))
 c.close()
 """
 
@@ -158,7 +182,79 @@ def validate_candidate(prior, cfg, value):
               'backup_ack_target_refused')
 
 
-def run(day, expected, *, execute=False):
+def no_writer(nonce):
+    """No transport for this operation and no running backup service."""
+    names = h.docker(['ps','-a','--format','{{.Names}}']).splitlines()
+    h.require(not any(nonce in n and 'backup' in n for n in names), 'backup_ack_container_evidence')
+    service = subprocess.run(['/usr/bin/systemctl','show','inkseq-business-backup.service',
+                              '-p','ActiveState','--value'],env=h.ENV,capture_output=True,text=True,timeout=30)
+    h.require(service.returncode == 0 and service.stdout.strip() in ('inactive','failed'),
+              'backup_ack_service_active')
+
+
+def qualify_transfer(prior, expected):
+    pins(expected)
+    cfg = h.validate_config(h.read(h.CONFIG),Path('/var/lib/cloud/data/instance-id').read_text().strip())
+    h.require(cfg['environment'] == 'production', 'backup_ack_production_only')
+    h.protected(h.HELPERS, True)
+    sys.path.insert(0,str(h.HELPERS))
+    import release
+    directory = h.ROOT/'releases'/expected['release']
+    release.approved_manifest(h.ROOT,directory,expected['release'])
+    manifest = release.manifest(directory,expected['release'])
+    h.approved_image(release,directory,manifest,expected['release'],pinned_image=expected['image'])
+    original = h.transfer_evidence(prior, cfg)
+    no_writer(original[0]['operation_id'])
+    return cfg, original
+
+
+def transfer_listing(cfg, nonce, image):
+    target = {**cfg['target'],'prefix':'business-backups/'+nonce}
+    command = ['run','--rm','--pull','never','--network','host','--read-only',
+        '--user','10001:10001','--cap-drop','ALL','--security-opt','no-new-privileges:true',
+        '--memory','256m','--cpus','0.5','--pids-limit','64',
+        '--env','AWS_EC2_METADATA_DISABLED=false','--env','AWS_CONFIG_FILE=/nonexistent',
+        '--env','AWS_SHARED_CREDENTIALS_FILE=/nonexistent',image,'python','-B','-c',LIST_TRANSFER,
+        json.dumps(target,sort_keys=True)]
+    value = json.loads(h.docker(command,timeout=300))
+    h.require(set(value) == {'bucket','prefix','versions','delete_markers','completion_present',
+                             'listing_complete','listing_started_at','checked_at'}
+              and value['bucket'] == target['bucket'] and value['prefix'] == target['prefix']+'/'
+              and type(value['versions']) is int and value['versions'] >= 0
+              and type(value['delete_markers']) is int and value['delete_markers'] == 0
+              and value['listing_complete'] is True, 'backup_ack_listing_invalid')
+    # A completion object means the copy may be whole: reconcile it, never call it failed.
+    h.require(value['completion_present'] is False, 'backup_ack_completion_present')
+    return value
+
+
+def adopt_transfer(prior, expected, *, execute=False):
+    """Caller owns the exclusive release lock. Plan never lists S3 or writes."""
+    cfg, original = qualify_transfer(prior, expected)
+    intent, evidence, _ = original
+    if not execute:
+        return {'state':'qualified_only','day':prior.name,'operation_id':intent['operation_id'],
+                'evidence':evidence,'automatic_retry':False}
+    listing = transfer_listing(cfg,intent['operation_id'],expected['image'])
+    h.require(qualify_transfer(prior, expected) == (cfg, original), 'backup_ack_qualification_changed')
+    value = {'version':3,'state':'failed_transfer_reconciled_not_completed','day':prior.name,
+        'operation_id':intent['operation_id'],'evidence':evidence,**listing,**expected,
+        'acknowledged_at':h.datetime.now(h.timezone.utc).isoformat(),
+        'no_writer_or_transport':True,'partials_preserved':True,'automatic_retry':False}
+    _, current, failure = h.transfer_evidence(prior, cfg)
+    start, checked, adopted = (h.capture_timestamp(value[k]) for k in ('listing_started_at','checked_at','acknowledged_at'))
+    h.require(value['evidence'] == current and failure <= start <= checked <= adopted
+              and (adopted-start).total_seconds() <= 300, 'backup_ack_listing_stale')
+    h.record(prior/h.FAILED_TRANSFER_ACK,value)
+    h.require(h.read(prior/h.FAILED_TRANSFER_ACK) == value, 'backup_ack_readback_changed')
+    future = (h.datetime.strptime(prior.name,'%Y-%m-%d')+timedelta(days=1)).date().isoformat()
+    h.reconciled_failed_transfer(prior,future,cfg)
+    return {'state':value['state'],'day':prior.name,'operation_id':intent['operation_id'],
+            'versions':value['versions'],'ack_sha256':digest(prior/h.FAILED_TRANSFER_ACK),
+            'completed':False,'automatic_retry':False}
+
+
+def run(day, expected, *, execute=False, transfer=False):
     h.require(os.geteuid() == 0 and type(execute) is bool, 'backup_ack_root_required')
     h.require(h.datetime.strptime(day,'%Y-%m-%d').date().isoformat() == day
               and day <= h.datetime.now(h.timezone.utc).date().isoformat(), 'backup_ack_day_invalid')
@@ -166,6 +262,8 @@ def run(day, expected, *, execute=False):
     fd = os.open(h.protected(h.ROOT/'release.lock'),os.O_RDWR|os.O_NOFOLLOW)
     try:
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if transfer:
+            return adopt_transfer(h.STATE/day,expected,execute=execute)
         return adopt(h.STATE/day,expected,execute=execute)
     finally:
         os.close(fd)
@@ -177,10 +275,12 @@ def main():
     for name in ('release','image','config-sha256','release-state-sha256','helper-sha256','operator-sha256'):
         parser.add_argument('--expected-'+name,required=True)
     parser.add_argument('--execute',action='store_true')
+    parser.add_argument('--transfer',action='store_true',
+                        help='the day failed during upload (#1335), not during capture')
     args = parser.parse_args()
     expected = {k.removeprefix('expected_'):v for k,v in vars(args).items() if k.startswith('expected_')}
     try:
-        print(json.dumps(run(args.day,expected,execute=args.execute)))
+        print(json.dumps(run(args.day,expected,execute=args.execute,transfer=args.transfer)))
         return 0
     except Exception:
         print(json.dumps({'state':'backup_ack_refused_or_unknown','automatic_retry':False}))

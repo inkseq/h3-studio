@@ -211,9 +211,16 @@ class ContractTests(unittest.TestCase):
                         host.retention_remote(
                             copy.deepcopy(item), 'approved-image', Path('/evidence')
                         )
+                    # An unverified reconciliation keeps its container as evidence.
+                    self.assertFalse(
+                        any(c.args[0][0] == 'rm' for c in docker.call_args_list)
+                    )
                 else:
                     host.retention_remote(item, 'approved-image', Path('/evidence'))
-                    args = docker.call_args.args[0]
+                    run, remove = (c.args[0] for c in docker.call_args_list)
+                    # The finished container is removed after the verified report (#1335).
+                    self.assertEqual(remove, ['rm', run[run.index('--name') + 1]])
+                    args = run
                     self.assertIn('reconcile', args)
                     self.assertNotIn('copy', args)
                     self.assertIn('--instance-role-only', args)
@@ -418,6 +425,8 @@ class FilesystemTests(unittest.TestCase):
 
     def remote(self, args, **kwargs):
         self.calls.append(args)
+        if args[0] == 'rm':
+            return ''
         mounts = {
             v.split(',dst=')[1].split(',')[0]: v.split('src=')[1].split(',')[0]
             for i, x in enumerate(args)
@@ -492,7 +501,9 @@ class FilesystemTests(unittest.TestCase):
         (manual / 'unique').write_bytes(b'keep')
         plan = host.retain_backups(self.cfg, 'approved-image', apply=False)
         self.assertEqual(len(plan['candidates']), 5)
-        self.assertEqual(len(self.calls), 3)
+        # Three reconciliations, each followed by removing its finished container.
+        self.assertEqual(len([c for c in self.calls if c[0] == 'run']), 3)
+        self.assertEqual(len([c for c in self.calls if c[0] == 'rm']), 3)
         self.assertTrue(
             all(v['app'].exists() and v['transport'].exists() for v in self.items)
         )
