@@ -120,17 +120,22 @@ tag qualifies only when:
 
 - its commit is not kept;
 - no bundle of that commit remains in `releases`, `incoming`,
-  `migration/releases` or `incoming-migrations`;
+  `migration/releases`, `incoming-migrations` or `publication`;
 - its image is neither protected nor used by any container (stopped ones too);
 - every tag on that image belongs to the same commit;
-- the commit's approved manifest, read back from the release bucket and matched
-  to its local root approval, names that tag;
+- the commit's approved manifest, read back from the release bucket, matches its
+  local root approval, passes the same schema and size checks the release fetch
+  tools apply, and names that tag;
+- for dispatch and dstack tags, the platform release proves first and the
+  migration manifest binds that exact platform manifest;
 - every file of that release is in the bucket with its SHA-256 metadata and
   AES256 encryption.
 
-The normal release tools recreate such a tag from that release. At most 32
-commits are proven per run, and the rest wait for later runs. Unproven tags are
-listed in `retained_image_tags`.
+The normal release tools recreate such a tag from that release. Commits without
+a local root approval never qualify, and they do not count toward the per-run
+budget of 32 commits. Tags that are refused or deferred to a later run are
+listed in `retained_image_tags` with a reason (`unproven_image_tag` or
+`deferred_proof_budget`).
 
 Containerd-loaded images may have local `sixnine-platform@sha256:...` or
 `sixnine-dispatch@sha256:...` aliases. Such aliases are eligible only when their

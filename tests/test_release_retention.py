@@ -5,6 +5,7 @@ import errno
 import gzip
 import hashlib
 import importlib
+import importlib.util
 import io
 import json
 import os
@@ -1603,6 +1604,7 @@ raise SystemExit(retention.main(['--apply','--scheduled']))
         platform='inkseq-platform',
         dispatch='inkseq-dispatch',
         dstack='inkseq-dstack',
+        bind_platform=True,
     ):
         """A promoted commit whose bundles are gone; approvals and S3 remain."""
         if not hasattr(self, 'bodies'):
@@ -1617,6 +1619,16 @@ raise SystemExit(retention.main(['--apply','--scheduled']))
                 }
 
             self.api.get_object.side_effect = get_object
+            spec = importlib.util.spec_from_file_location(
+                'retention_orphan_trusted_maintenance',
+                Path(__file__).resolve().parents[1] / 'deploy/dstack/maintenance.py',
+            )
+            helper = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(helper)
+            self.stack.enter_context(
+                patch.object(release, 'migration_helper', return_value=helper)
+            )
+            self.helper = helper
         (self.root / 'approved-migrations').mkdir(exist_ok=True)
         ids = {}
         for kind, repository in (
@@ -1642,49 +1654,63 @@ raise SystemExit(retention.main(['--apply','--scheduled']))
                 }
             raw = json.dumps(value).encode()
             self.bodies[f'releases/{commit}/{key}'] = raw
-            (self.root / approvals / (commit + '.sha256')).write_text(
-                hashlib.sha256(raw).hexdigest()
-            )
+            digest = hashlib.sha256(raw).hexdigest()
+            (self.root / approvals / (commit + '.sha256')).write_text(digest)
+            return digest
 
-        publish(
+        platform_sha256 = publish(
             'release-manifest.json',
             'approved-releases',
             {
                 'commit': commit,
                 'image': platform + ':' + commit,
                 'image_id': 'sha256:' + '1' * 64,
-                'files': {'image.tar.gz': '1' * 64, 'compose.yaml': '2' * 64},
+                'files': {
+                    name: hashlib.sha256(name.encode()).hexdigest()
+                    for name in release.FILES
+                },
             },
             '',
         )
+        migration = {
+            'version': 1,
+            'commit': commit,
+            'platform_manifest_sha256': platform_sha256 if bind_platform else '0' * 64,
+            'source_index_sha256': '2' * 64,
+            'dispatch': {
+                'image': dispatch + ':' + commit,
+                'image_id': 'sha256:' + '3' * 64,
+            },
+            'dstack': {
+                'image': dstack + ':' + commit,
+                'image_id': 'sha256:' + '4' * 64,
+            },
+        }
+        migration['files'] = {
+            name: hashlib.sha256(name.encode()).hexdigest()
+            for name in self.helper.artifact_files(migration)
+        }
+        migration['dstack']['provenance_sha256'] = migration['files'][
+            'dstack-native-provenance.json'
+        ]
         publish(
             'migration/migration-manifest.json',
             'approved-migrations',
-            {
-                'commit': commit,
-                'dispatch': {
-                    'image': dispatch + ':' + commit,
-                    'image_id': 'sha256:' + '3' * 64,
-                },
-                'dstack': {
-                    'image': dstack + ':' + commit,
-                    'image_id': 'sha256:' + '4' * 64,
-                    'provenance_sha256': '5' * 64,
-                },
-                'files': {
-                    'dispatch-image.tar.gz': '3' * 64,
-                    'dstack-server-image.tar.gz': '4' * 64,
-                    'dstack-native-provenance.json': '5' * 64,
-                },
-            },
+            migration,
             'migration/',
         )
         return ids
 
+    def tags_of(self, commit, repositories=None):
+        return {
+            repository + ':' + commit
+            for repository in repositories
+            or ('inkseq-platform', 'inkseq-dispatch', 'inkseq-dstack')
+        }
+
     def test_orphaned_tags_of_every_repository_are_removed_once_restorable(self):
-        commit = '9' * 40
+        commit, legacy = '9' * 40, '8' * 40
         self.orphan(commit)
-        legacy = '8' * 40
         self.orphan(
             legacy,
             platform='sixnine-platform',
@@ -1692,44 +1718,90 @@ raise SystemExit(retention.main(['--apply','--scheduled']))
             dstack='sixnine-dstack',
         )
         value = self.plan()
-        expected = {
-            repository + ':' + commit
-            for repository in ('inkseq-platform', 'inkseq-dispatch', 'inkseq-dstack')
-        } | {
-            repository + ':' + legacy
-            for repository in ('sixnine-platform', 'sixnine-dispatch', 'sixnine-dstack')
-        }
-        tags = {item['tag'] for item in value['image_candidates']}
-        self.assertTrue(expected <= tags)
+        expected = self.tags_of(commit) | self.tags_of(
+            legacy, ('sixnine-platform', 'sixnine-dispatch', 'sixnine-dstack')
+        )
+        self.assertTrue(expected <= {item['tag'] for item in value['image_candidates']})
         self.assertEqual(value['retained_image_tags'], [])
         # A plan is read-only.
         self.assertFalse(any(call[:2] == ['image', 'rm'] for call in self.calls))
-        result = retention.apply_locked(self.root, value, command=self.command)
-        for tag in expected:
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux descriptor-relative deletion')
+    def test_apply_removes_each_orphaned_tag_by_name(self):
+        commit = '9' * 40
+        self.orphan(commit)
+        result = retention.apply_locked(self.root, self.plan(), command=self.command)
+        for tag in self.tags_of(commit):
             self.assertIn(['image', 'rm', tag], self.calls)
         self.assertTrue(
-            expected <= {item['tag'] for item in result['removed_image_tags']}
+            self.tags_of(commit)
+            <= {item['tag'] for item in result['removed_image_tags']}
+        )
+
+    def test_a_kept_commit_without_any_bundle_keeps_its_tags(self):
+        commit = '9' * 40
+        self.orphan(commit)
+        (self.root / 'release-retention-pins.json').write_text(
+            json.dumps({'version': 1, 'commits': [commit]})
+        )
+        value = self.plan()
+        self.assertIn(commit, value['kept_commits'])
+        self.assertFalse(
+            any(commit in item['tag'] for item in value['image_candidates'])
         )
 
     def test_an_orphan_without_a_complete_approved_release_keeps_its_tags(self):
         commit = '9' * 40
         self.orphan(commit)
         del self.s3[f'releases/{commit}/migration/dstack-native-provenance.json']
+        value = self.plan()
+        tags = {item['tag'] for item in value['image_candidates']}
+        # The platform release still proves; the incomplete migration does not.
+        self.assertIn('inkseq-platform:' + commit, tags)
+        self.assertNotIn('inkseq-dispatch:' + commit, tags)
+        self.assertNotIn('inkseq-dstack:' + commit, tags)
         (self.root / 'approved-releases' / (commit + '.sha256')).write_text('0' * 64)
         value = self.plan()
         self.assertFalse(
             any(commit in item['tag'] for item in value['image_candidates'])
         )
         self.assertEqual(
-            sorted(item['tag'] for item in value['retained_image_tags']),
-            sorted(
-                repository + ':' + commit
-                for repository in (
-                    'inkseq-platform',
-                    'inkseq-dispatch',
-                    'inkseq-dstack',
-                )
-            ),
+            {item['tag'] for item in value['retained_image_tags']}, self.tags_of(commit)
+        )
+
+    def test_migration_tags_need_the_bound_platform_release(self):
+        commit = '9' * 40
+        self.orphan(commit, bind_platform=False)
+        tags = {item['tag'] for item in self.plan()['image_candidates']}
+        self.assertEqual(
+            {tag for tag in tags if commit in tag}, {'inkseq-platform:' + commit}
+        )
+
+    def test_a_tag_the_approved_manifest_does_not_name_is_kept(self):
+        commit = '9' * 40
+        ids = self.orphan(commit)
+        image = next(
+            item for item in self.image_details if item['Id'] == ids['platform']
+        )
+        image['RepoTags'] = ['sixnine-platform:' + commit]
+        image['RepoDigests'] = []
+        tags = {item['tag'] for item in self.plan()['image_candidates']}
+        self.assertNotIn('sixnine-platform:' + commit, tags)
+        self.assertIn('inkseq-dispatch:' + commit, tags)
+
+    def test_a_manifest_outside_the_fetch_schema_proves_nothing(self):
+        commit = '9' * 40
+        self.orphan(commit)
+        key = f'releases/{commit}/release-manifest.json'
+        value = json.loads(self.bodies[key])
+        value['files'] = {'image.tar.gz': value['files']['image.tar.gz']}
+        self.bodies[key] = json.dumps(value).encode()
+        (self.root / 'approved-releases' / (commit + '.sha256')).write_text(
+            hashlib.sha256(self.bodies[key]).hexdigest()
+        )
+        value = self.plan()
+        self.assertFalse(
+            any(commit in item['tag'] for item in value['image_candidates'])
         )
 
     def test_orphan_tags_in_use_kept_shared_or_foreign_are_never_candidates(self):
@@ -1786,14 +1858,27 @@ raise SystemExit(retention.main(['--apply','--scheduled']))
             value['image_candidates'],
         )
 
-    def test_orphan_proofs_per_run_are_bounded(self):
+    def test_proof_budget_counts_only_approved_commits_and_lists_the_rest(self):
         for commit in ('9' * 40, '8' * 40):
             self.orphan(commit)
+        # A hand-loaded image with no local approval sorts first but never proves.
+        stray = '0' * 40
+        self.image_details.append(
+            {
+                'Id': 'sha256:' + '5' * 64,
+                'RepoTags': ['inkseq-platform:' + stray],
+                'RepoDigests': [],
+            }
+        )
         with patch.object(retention, 'MAX_ORPHAN_COMMITS', 1):
             value = self.plan()
         tags = {item['tag'] for item in value['image_candidates']}
-        self.assertIn('inkseq-platform:' + '8' * 40, tags)
+        self.assertTrue(self.tags_of('8' * 40) <= tags)
         self.assertFalse(any('9' * 40 in tag for tag in tags))
+        reasons = {item['tag']: item['reason'] for item in value['retained_image_tags']}
+        self.assertEqual(reasons['inkseq-platform:' + stray], 'unproven_image_tag')
+        for tag in self.tags_of('9' * 40):
+            self.assertEqual(reasons[tag], 'deferred_proof_budget')
 
 
 if __name__ == '__main__':
