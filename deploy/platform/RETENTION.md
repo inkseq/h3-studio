@@ -111,6 +111,27 @@ container removal. It never prunes builder cache. Global dangling prune is
 skipped whenever a protected current/rollback image has no tag, even if Docker
 reports a digest alias; current images and rollback dependencies remain usable.
 
+A bundle's tag is the exact name its approved manifest loads the archive under
+(`sixnine-*` before the 2026-10-30 rename, `inkseq-*` after). Tags whose bundles
+were already removed are handled separately (#1331). Bundle removal never took the
+renamed `inkseq-*` tags or the dstack image, so each promotion left about 120 MB
+of image layers behind. A managed `{sixnine,inkseq}-{platform,dispatch,dstack}`
+tag qualifies only when:
+
+- its commit is not kept;
+- no bundle of that commit remains in `releases`, `incoming`,
+  `migration/releases` or `incoming-migrations`;
+- its image is neither protected nor used by any container (stopped ones too);
+- every tag on that image belongs to the same commit;
+- the commit's approved manifest, read back from the release bucket and matched
+  to its local root approval, names that tag;
+- every file of that release is in the bucket with its SHA-256 metadata and
+  AES256 encryption.
+
+The normal release tools recreate such a tag from that release. At most 32
+commits are proven per run, and the rest wait for later runs. Unproven tags are
+listed in `retained_image_tags`.
+
 Containerd-loaded images may have local `sixnine-platform@sha256:...` or
 `sixnine-dispatch@sha256:...` aliases. Such aliases are eligible only when their
 repository matches the verified bundle kind and the digest equals the actual

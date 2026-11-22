@@ -167,7 +167,7 @@ class RetentionTests(unittest.TestCase):
                     'ServerSideEncryption': 'AES256',
                 }
 
-    def platform(self, commit, *, targeted=False):
+    def platform(self, commit, *, targeted=False, repository='sixnine-platform'):
         folder = self.root / 'releases' / commit
         folder.mkdir()
         config = json.dumps(
@@ -189,7 +189,7 @@ class RetentionTests(unittest.TestCase):
                         [
                             {
                                 'Config': image_id[7:] + '.json',
-                                'RepoTags': ['sixnine-platform:' + commit],
+                                'RepoTags': [repository + ':' + commit],
                                 'Layers': [],
                             }
                         ]
@@ -208,7 +208,7 @@ class RetentionTests(unittest.TestCase):
             )
         manifest = {
             'commit': commit,
-            'image': 'sixnine-platform:' + commit,
+            'image': repository + ':' + commit,
             'image_id': image_id,
             'files': {name: release.checksum(folder / name) for name in files},
         }
@@ -220,7 +220,7 @@ class RetentionTests(unittest.TestCase):
         self.image_details.append(
             {
                 'Id': image_id,
-                'RepoTags': ['sixnine-platform:' + commit],
+                'RepoTags': [repository + ':' + commit],
                 'RepoDigests': [],
             }
         )
@@ -1593,6 +1593,207 @@ raise SystemExit(retention.main(['--apply','--scheduled']))
             ],
             manifest['files']['dispatch-image.tar.gz'],
         )
+
+    # #1331: tags left behind after their commit's bundles were removed.
+
+    def orphan(
+        self,
+        commit,
+        *,
+        platform='inkseq-platform',
+        dispatch='inkseq-dispatch',
+        dstack='inkseq-dstack',
+    ):
+        """A promoted commit whose bundles are gone; approvals and S3 remain."""
+        if not hasattr(self, 'bodies'):
+            self.bodies = {}
+
+            def get_object(*, Bucket, Key):
+                raw = self.bodies[Key]
+                return {
+                    'ContentLength': len(raw),
+                    'ServerSideEncryption': 'AES256',
+                    'Body': io.BytesIO(raw),
+                }
+
+            self.api.get_object.side_effect = get_object
+        (self.root / 'approved-migrations').mkdir(exist_ok=True)
+        ids = {}
+        for kind, repository in (
+            ('platform', platform),
+            ('dispatch', dispatch),
+            ('dstack', dstack),
+        ):
+            ids[kind] = 'sha256:' + hashlib.sha256((kind + commit).encode()).hexdigest()
+            self.image_details.append(
+                {
+                    'Id': ids[kind],
+                    'RepoTags': [repository + ':' + commit],
+                    'RepoDigests': [repository + '@' + ids[kind]],
+                }
+            )
+
+        def publish(key, approvals, value, prefix):
+            for name, digest in value['files'].items():
+                self.s3[f'releases/{commit}/{prefix}{name}'] = {
+                    'ContentLength': 10,
+                    'Metadata': {'sha256': digest},
+                    'ServerSideEncryption': 'AES256',
+                }
+            raw = json.dumps(value).encode()
+            self.bodies[f'releases/{commit}/{key}'] = raw
+            (self.root / approvals / (commit + '.sha256')).write_text(
+                hashlib.sha256(raw).hexdigest()
+            )
+
+        publish(
+            'release-manifest.json',
+            'approved-releases',
+            {
+                'commit': commit,
+                'image': platform + ':' + commit,
+                'image_id': 'sha256:' + '1' * 64,
+                'files': {'image.tar.gz': '1' * 64, 'compose.yaml': '2' * 64},
+            },
+            '',
+        )
+        publish(
+            'migration/migration-manifest.json',
+            'approved-migrations',
+            {
+                'commit': commit,
+                'dispatch': {
+                    'image': dispatch + ':' + commit,
+                    'image_id': 'sha256:' + '3' * 64,
+                },
+                'dstack': {
+                    'image': dstack + ':' + commit,
+                    'image_id': 'sha256:' + '4' * 64,
+                    'provenance_sha256': '5' * 64,
+                },
+                'files': {
+                    'dispatch-image.tar.gz': '3' * 64,
+                    'dstack-server-image.tar.gz': '4' * 64,
+                    'dstack-native-provenance.json': '5' * 64,
+                },
+            },
+            'migration/',
+        )
+        return ids
+
+    def test_orphaned_tags_of_every_repository_are_removed_once_restorable(self):
+        commit = '9' * 40
+        self.orphan(commit)
+        legacy = '8' * 40
+        self.orphan(
+            legacy,
+            platform='sixnine-platform',
+            dispatch='sixnine-dispatch',
+            dstack='sixnine-dstack',
+        )
+        value = self.plan()
+        expected = {
+            repository + ':' + commit
+            for repository in ('inkseq-platform', 'inkseq-dispatch', 'inkseq-dstack')
+        } | {
+            repository + ':' + legacy
+            for repository in ('sixnine-platform', 'sixnine-dispatch', 'sixnine-dstack')
+        }
+        tags = {item['tag'] for item in value['image_candidates']}
+        self.assertTrue(expected <= tags)
+        self.assertEqual(value['retained_image_tags'], [])
+        # A plan is read-only.
+        self.assertFalse(any(call[:2] == ['image', 'rm'] for call in self.calls))
+        result = retention.apply_locked(self.root, value, command=self.command)
+        for tag in expected:
+            self.assertIn(['image', 'rm', tag], self.calls)
+        self.assertTrue(
+            expected <= {item['tag'] for item in result['removed_image_tags']}
+        )
+
+    def test_an_orphan_without_a_complete_approved_release_keeps_its_tags(self):
+        commit = '9' * 40
+        self.orphan(commit)
+        del self.s3[f'releases/{commit}/migration/dstack-native-provenance.json']
+        (self.root / 'approved-releases' / (commit + '.sha256')).write_text('0' * 64)
+        value = self.plan()
+        self.assertFalse(
+            any(commit in item['tag'] for item in value['image_candidates'])
+        )
+        self.assertEqual(
+            sorted(item['tag'] for item in value['retained_image_tags']),
+            sorted(
+                repository + ':' + commit
+                for repository in (
+                    'inkseq-platform',
+                    'inkseq-dispatch',
+                    'inkseq-dstack',
+                )
+            ),
+        )
+
+    def test_orphan_tags_in_use_kept_shared_or_foreign_are_never_candidates(self):
+        commit, other = '9' * 40, '8' * 40
+        ids = self.orphan(commit)
+        self.orphan(other)
+        # A stopped container still uses the platform image.
+        self.containers = [
+            {
+                'Id': '1' * 64,
+                'Image': ids['platform'],
+                'State': {'Running': False},
+                'Config': {'Labels': {}},
+                'Mounts': [],
+            }
+        ]
+        images = {image['Id']: image for image in self.image_details}
+        images[ids['dispatch']]['RepoTags'].append('someone-else:latest')
+        images[ids['dstack']]['RepoTags'].append('inkseq-dstack:' + '6' * 40)
+        kept = 'sha256:' + '7' * 64
+        self.image_details.append(
+            {
+                'Id': kept,
+                'RepoTags': ['inkseq-dstack:' + self.current],
+                'RepoDigests': [],
+            }
+        )
+        value = self.plan()
+        tags = {item['tag'] for item in value['image_candidates']}
+        self.assertFalse(any(commit in tag for tag in tags))
+        self.assertNotIn('inkseq-dstack:' + self.current, tags)
+        self.assertIn('inkseq-platform:' + other, tags)
+
+    def test_an_orphan_whose_bundle_is_still_on_disk_is_left_to_the_bundle(self):
+        commit = '9' * 40
+        self.orphan(commit)
+        (self.root / 'incoming' / commit).mkdir()
+        value = self.plan()
+        self.assertFalse(
+            any(commit in item['tag'] for item in value['image_candidates'])
+        )
+        self.assertEqual(self.api.get_object.call_count, 0)
+
+    def test_renamed_repository_tag_of_a_removed_bundle_is_removed_with_it(self):
+        renamed = '2' * 40
+        folder, image_id = self.platform(renamed, repository='inkseq-platform')
+        os.utime(folder, ns=(1, 1))
+        value = self.plan()
+        self.assertIn(
+            'releases/' + renamed, [item['relative'] for item in value['candidates']]
+        )
+        self.assertIn(
+            {'tag': 'inkseq-platform:' + renamed, 'image_id': image_id},
+            value['image_candidates'],
+        )
+
+    def test_orphan_proofs_per_run_are_bounded(self):
+        for commit in ('9' * 40, '8' * 40):
+            self.orphan(commit)
+        with patch.object(retention, 'MAX_ORPHAN_COMMITS', 1):
+            value = self.plan()
+        tags = {item['tag'] for item in value['image_candidates']}
+        self.assertIn('inkseq-platform:' + '8' * 40, tags)
+        self.assertFalse(any('9' * 40 in tag for tag in tags))
 
 
 if __name__ == '__main__':
