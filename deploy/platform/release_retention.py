@@ -31,6 +31,11 @@ ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8",
 MAX_ENTRIES = 8192
 MAX_OBJECTS = 4096
 EXTRA_RELEASES = 3
+# Managed image tags. The repositories were renamed sixnine-* -> inkseq-* on
+# 2026-10-30; both stay managed so neither generation is left behind (#1331).
+MANAGED_TAG = re.compile(r'(?:sixnine|inkseq)-(platform|dispatch|dstack):([0-9a-f]{40})\Z')
+# Bounds S3 reads per run; the rest of a backlog is proven on later runs.
+MAX_ORPHAN_COMMITS = 32
 NONCE = re.compile(r'[0-9a-f]{32}\Z')
 # Only fixed source literals may cross the stderr boundary. In particular,
 # exception messages from SDKs, the OS and child processes can contain secrets.
@@ -380,6 +385,7 @@ def bundle(root, directory, kind, api, *, installed=False, image_cache=None, pub
         payloads['frontend.tar.gz'] = (value['archive_sha256'], value['archive_bytes'])
     remote_proof(api, commit, {'platform': '', 'migration': 'migration/', 'frontend': 'frontend/'}[kind], payloads)
     image_id = value.get('image_id') or value.get('dispatch', {}).get('image_id')
+    image_name = value.get('image') or value.get('dispatch', {}).get('image')
     image_ids = []
     if image_id:
         cache = image_cache if image_cache is not None else {}
@@ -389,7 +395,8 @@ def bundle(root, directory, kind, api, *, installed=False, image_cache=None, pub
             cache[key] = release.validate_image_archive(artifact / ('image.tar.gz' if kind == 'platform' else
                 'dispatch-image.tar.gz'), image_value)
         image_ids = sorted(set(cache[key]) | {image_id})
-    return {**snapshot, 'commit': commit, 'kind': kind, 'image_ids': image_ids}
+    return {**snapshot, 'commit': commit, 'kind': kind, 'image_ids': image_ids,
+        'image_names': [image_name] if image_ids and type(image_name) is str else []}
 
 
 @contextmanager
@@ -695,7 +702,12 @@ def plan_locked(root=release.ROOT, *, api, command=release.command):
             protected_images.update(image_cache[key])
             protected_images.add(value['dispatch']['image_id'])
     image_candidates = eligible_image_tags(images, candidates, protected_images)
+    orphans, retained_tags = orphan_image_tags(root, images, kept, protected_images, api)
+    seen = {item['tag'] for item in image_candidates}
+    image_candidates = sorted(image_candidates + [item for item in orphans if item['tag'] not in seen],
+        key=lambda value: value['tag'])
     return {'version': 1, 'state': 'retention_plan', 'kept_commits': sorted(kept), 'pointers': observed,
+        'retained_image_tags': retained_tags,
         'newest_extra_commits': extras,
         'publication_contexts': contexts,
         'candidates': candidates, 'retained': retained, 'image_candidates': image_candidates,
@@ -707,17 +719,22 @@ def eligible_image_tags(images, candidates, protected_images):
     """Only exact managed tags bound to a proven old archive, never image IDs."""
     aliases = {}
     for candidate in candidates:
-        repository = {'platform': 'sixnine-platform', 'migration': 'sixnine-dispatch'}.get(candidate['kind'])
-        if repository is None:
+        legacy = {'platform': 'sixnine-platform', 'migration': 'sixnine-dispatch'}.get(candidate['kind'])
+        if legacy is None:
             continue
         commit = commit_value(candidate['commit'])
+        # Only the name the approved manifest loads the archive under (#1331).
+        names = candidate.get('image_names') or [legacy + ':' + commit]
+        repositories = {name.split(':', 1)[0] for name in names if type(name) is str and name in (
+            legacy + ':' + commit, legacy.replace('sixnine-', 'inkseq-') + ':' + commit)}
         identities = set(candidate['image_ids'])
         release.require(all(type(value) is str and IMAGE.fullmatch(value) for value in identities),
                         'retention_image_identity_invalid')
         for image_id in identities:
             allowed = aliases.setdefault(image_id, {'tags': set(), 'digests': set()})
-            allowed['tags'].add(repository + ':' + commit)
-            allowed['digests'].add(repository + '@' + image_id)
+            for repository in repositories:
+                allowed['tags'].add(repository + ':' + commit)
+                allowed['digests'].add(repository + '@' + image_id)
     result = []
     for image in images:
         image_id = image.get('Id')
@@ -730,6 +747,151 @@ def eligible_image_tags(images, candidates, protected_images):
         if image_id not in protected_images and owned:
             result.extend({'tag': tag, 'image_id': image_id} for tag in sorted(set(tags)))
     return sorted(result, key=lambda value: value['tag'])
+
+
+def migration_metadata(value, commit):
+    """The migration manifest schema the fetch/install helper enforces, without local files."""
+    helper = release.migration_helper()
+    release.require(type(value) is dict and value.get('commit') == commit and type(value.get('files')) is dict
+        and set(value['files']) == helper.artifact_files(value)
+        and type(value.get('platform_manifest_sha256')) is str
+        and release.DIGEST.fullmatch(value['platform_manifest_sha256']), 'retention_directory_identity_invalid')
+    dispatch = value.get('dispatch')
+    release.require(type(dispatch) is dict and set(dispatch) == {'image', 'image_id'}
+        and dispatch['image'] in ('sixnine-dispatch:' + commit, 'inkseq-dispatch:' + commit)
+        and type(dispatch['image_id']) is str and IMAGE.fullmatch(dispatch['image_id']),
+        'retention_image_identity_invalid')
+    if 'dstack' in value:
+        server = value['dstack']
+        release.require(type(server) is dict and set(server) == {'image', 'image_id', 'provenance_sha256'}
+            and server['image'] in ('sixnine-dstack:' + commit, 'inkseq-dstack:' + commit)
+            and type(server['image_id']) is str and IMAGE.fullmatch(server['image_id'])
+            and server['provenance_sha256'] == value['files'].get('dstack-native-provenance.json'),
+            'retention_image_identity_invalid')
+    return value
+
+
+def remote_manifest(root, api, commit, kind):
+    """The approved manifest, read back from the immutable release bucket.
+
+    Returns the manifest and its approved SHA-256. The same schema and size the
+    release fetch tools enforce apply, and every file of the release must be in
+    the bucket with its SHA-256 metadata and AES256 encryption.
+    """
+    import fetch_release_s3
+    import tempfile
+    folder, key, limit = {'platform': ('approved-releases', 'release-manifest.json', 16384),
+        'migration': ('approved-migrations', 'migration/migration-manifest.json', 32768)}[kind]
+    path = root / folder / (commit + '.sha256')
+    safe_ancestors(root, path)
+    release.regular(path, root_owned=True, maximum=128)
+    expected = path.read_text(encoding='ascii').strip()
+    release.require(release.DIGEST.fullmatch(expected), 'retention_independent_approval_missing')
+    response = api.get_object(Bucket=fetch_release_s3.BUCKET, Key=f'releases/{commit}/{key}')
+    try:
+        release.require(type(response) is dict and response.get('ServerSideEncryption') == 'AES256'
+            and type(response.get('ContentLength')) is int and 0 < response['ContentLength'] <= limit,
+            'retention_s3_restore_proof_missing')
+        raw = response['Body'].read(limit + 1)
+    finally:
+        body = response.get('Body') if type(response) is dict else None
+        if body is not None and hasattr(body, 'close'):
+            body.close()
+    release.require(type(raw) is bytes and len(raw) == response['ContentLength']
+        and hashlib.sha256(raw).hexdigest() == expected, 'retention_independent_approval_missing')
+    if kind == 'platform':
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / 'release-manifest.json').write_bytes(raw)
+            value = release.manifest_metadata(Path(scratch), commit)
+    else:
+        value = migration_metadata(json.loads(raw), commit)
+    release.require(0 < len(value['files']) <= MAX_OBJECTS, 'retention_remote_proof_limit')
+    prefix = 'migration/' if kind == 'migration' else ''
+    for name, digest in value['files'].items():
+        release.require(type(name) is str and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', name)
+            and type(digest) is str and release.DIGEST.fullmatch(digest), 'retention_s3_restore_proof_missing')
+        head = api.head_object(Bucket=fetch_release_s3.BUCKET, Key=f'releases/{commit}/{prefix}{name}')
+        release.require(type(head) is dict and type(head.get('ContentLength')) is int and head['ContentLength'] > 0
+            and (head.get('Metadata') or {}).get('sha256') == digest
+            and head.get('ServerSideEncryption') == 'AES256', 'retention_s3_restore_proof_missing')
+    return value, expected
+
+
+def restorable_tags(root, api, commit):
+    """Tags the normal release tools recreate from this commit's approved S3 release.
+
+    The platform release must prove first: installing a migration needs it, and
+    the migration manifest must bind that exact platform manifest.
+    """
+    try:
+        platform, platform_sha256 = remote_manifest(root, api, commit, 'platform')
+    except Exception:
+        return set()
+    names = {platform['image']}
+    try:
+        migration, _ = remote_manifest(root, api, commit, 'migration')
+    except Exception:
+        return names
+    if migration['platform_manifest_sha256'] == platform_sha256:
+        names.add(migration['dispatch']['image'])
+        if 'dstack' in migration:
+            names.add(migration['dstack']['image'])
+    return names
+
+
+def orphan_image_tags(root, images, kept, protected_images, api):
+    """Managed tags left behind after their commit's bundles were removed (#1331).
+
+    Bundle removal only took tags it could bind to a local archive, and never the
+    renamed inkseq-* repositories or the dstack image, so every promotion left
+    its images on disk. A tag qualifies when its commit is not kept, no bundle of
+    that commit remains on disk, its image is not protected or used by any
+    container, every tag on the image belongs to that one commit, and the
+    approved release that recreates it is complete in the release bucket.
+    """
+    present = set()
+    for relative in ('releases', 'incoming', 'migration/releases', 'incoming-migrations', 'publication'):
+        parent = root / relative
+        if parent.is_dir() and not parent.is_symlink():
+            present.update(entry.name for entry in parent.iterdir())
+    owners = {}
+    for image in images:
+        image_id = image.get('Id')
+        release.require(type(image_id) is str and IMAGE.fullmatch(image_id), 'retention_image_identity_invalid')
+        tags = image.get('RepoTags') or []
+        release.require(type(tags) is list and all(type(tag) is str for tag in tags), 'retention_image_tags_invalid')
+        matches = [MANAGED_TAG.fullmatch(tag) for tag in tags]
+        commits = {match[2] for match in matches if match}
+        if not tags or not all(matches) or len(commits) != 1:
+            continue
+        commit = commits.pop()
+        if commit in kept or commit in present or image_id in protected_images:
+            continue
+        owners.setdefault(commit, []).append(image)
+    result, retained = [], []
+
+    def retain(commit, reason):
+        retained.extend({'tag': tag, 'reason': reason}
+            for image in owners[commit] for tag in sorted(set(image['RepoTags'])))
+
+    # Only commits with a local root approval can ever prove; the per-run budget
+    # is spent on those, so unprovable commits never starve the backlog.
+    approved = [commit for commit in sorted(owners)
+        if (root / 'approved-releases' / (commit + '.sha256')).is_file()]
+    for commit in sorted(set(owners) - set(approved)):
+        retain(commit, 'unproven_image_tag')
+    for commit in approved[MAX_ORPHAN_COMMITS:]:
+        retain(commit, 'deferred_proof_budget')
+    for commit in approved[:MAX_ORPHAN_COMMITS]:
+        names = restorable_tags(root, api, commit)
+        for image in owners[commit]:
+            tags, digests = set(image['RepoTags']), set(image.get('RepoDigests') or [])
+            repositories = {tag.split(':', 1)[0] for tag in tags}
+            if tags <= names and digests <= {repository + '@' + image['Id'] for repository in repositories}:
+                result.extend({'tag': tag, 'image_id': image['Id']} for tag in sorted(tags))
+            else:
+                retained.extend({'tag': tag, 'reason': 'unproven_image_tag'} for tag in sorted(tags))
+    return result, sorted(retained, key=lambda value: value['tag'])
 
 
 def delete_tree(root, snapshot):
@@ -863,7 +1025,8 @@ def _apply_locked(root, plan, *, command, prune_cache, publication_observed):
         'removed_artifacts': [{'relative': item['relative'], 'commit': item['commit'], 'bytes': item['bytes']}
             for item in plan['candidates']],
         'removed_file_bytes': plan['reclaimable_file_bytes'], 'removed_image_tags': removed_tags,
-        'retained': plan['retained'], 'kept_commits': plan['kept_commits'],
+        'retained': plan['retained'], 'retained_image_tags': plan.get('retained_image_tags', []),
+        'kept_commits': plan['kept_commits'],
         'persistent_data_touched': False, 'dangling_images_pruned': dangling_pruned,
         'build_cache_touched': False}
 
