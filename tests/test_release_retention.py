@@ -1730,13 +1730,38 @@ raise SystemExit(retention.main(['--apply','--scheduled']))
     def test_apply_removes_each_orphaned_tag_by_name(self):
         commit = '9' * 40
         self.orphan(commit)
-        result = retention.apply_locked(self.root, self.plan(), command=self.command)
+        plan = self.plan()
+        self.calls.clear()
+        result = retention.apply_locked(self.root, plan, command=self.command)
         for tag in self.tags_of(commit):
             self.assertIn(['image', 'rm', tag], self.calls)
         self.assertTrue(
             self.tags_of(commit)
             <= {item['tag'] for item in result['removed_image_tags']}
         )
+        # Each removal re-reads only its own image, never the whole inventory.
+        removals = [call for call in self.calls if call[:2] == ['image', 'rm']]
+        single = [
+            call
+            for call in self.calls
+            if call[:2] == ['image', 'inspect'] and len(call) == 3
+        ]
+        self.assertEqual(len(single), len(removals))
+        self.assertLessEqual(
+            sum(1 for call in self.calls if call[:2] == ['image', 'ls']), 2
+        )
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux descriptor-relative deletion')
+    def test_apply_refuses_a_tag_that_moved_to_another_image(self):
+        commit = '9' * 40
+        ids = self.orphan(commit)
+        plan = self.plan()
+        image = next(i for i in self.image_details if i['Id'] == ids['platform'])
+        image['RepoTags'] = []
+        with self.assertRaises(release.ReleaseError) as raised:
+            retention.apply_locked(self.root, plan, command=self.command)
+        self.assertEqual(raised.exception.args[0], 'retention_image_tag_changed')
+        self.assertNotIn(['image', 'rm', 'inkseq-platform:' + commit], self.calls)
 
     def test_a_kept_commit_without_any_bundle_keeps_its_tags(self):
         commit = '9' * 40

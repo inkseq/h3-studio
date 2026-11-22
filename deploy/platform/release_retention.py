@@ -267,18 +267,33 @@ def keep_policy(root, containers):
 INVENTORY_TIMEOUT = 180
 
 
-def docker_snapshot(command=release.command):
+def container_snapshot(command=release.command):
     ids = command(['ps', '--all', '--quiet', '--no-trunc'], environment=ENV, timeout=INVENTORY_TIMEOUT).decode().split()
     release.require(len(ids) <= 128 and all(re.fullmatch(r'[0-9a-f]{64}', value) for value in ids),
                     'retention_container_inventory_invalid')
     containers = json.loads(command(['inspect', *ids], environment=ENV, timeout=INVENTORY_TIMEOUT)) if ids else []
+    release.require(type(containers) is list and len(containers) == len(ids), 'retention_docker_inventory_incomplete')
+    return containers
+
+
+def image_snapshot(image_id, command=release.command):
+    """One image by its exact ID; a full image inventory takes ~40 s on a large host."""
+    release.require(type(image_id) is str and IMAGE.fullmatch(image_id), 'retention_image_identity_invalid')
+    details = json.loads(command(['image', 'inspect', image_id], environment=ENV, timeout=INVENTORY_TIMEOUT))
+    release.require(type(details) is list, 'retention_docker_inventory_incomplete')
+    matches = [item for item in details if type(item) is dict and item.get('Id') == image_id]
+    release.require(len(matches) == 1, 'retention_image_tag_changed')
+    return matches[0]
+
+
+def docker_snapshot(command=release.command):
+    containers = container_snapshot(command)
     images = command(['image', 'ls', '--all', '--quiet', '--no-trunc'], environment=ENV, timeout=INVENTORY_TIMEOUT).decode().split()
     release.require(len(images) <= 512 and all(IMAGE.fullmatch(value) for value in images),
                     'retention_image_inventory_invalid')
     images = sorted(set(images))
     details = json.loads(command(['image', 'inspect', *images], environment=ENV, timeout=INVENTORY_TIMEOUT)) if images else []
-    release.require(type(containers) is list and len(containers) == len(ids)
-        and type(details) is list and len(details) == len(images), 'retention_docker_inventory_incomplete')
+    release.require(type(details) is list and len(details) == len(images), 'retention_docker_inventory_incomplete')
     return containers, details
 
 
@@ -1002,13 +1017,15 @@ def _apply_locked(root, plan, *, command, prune_cache, publication_observed):
     removed_tags = []
     for candidate in plan['image_candidates']:
         # Docker itself refuses images referenced by a new container; never
-        # force removal. Re-read all containers before each precise deletion.
+        # force removal. Re-read all containers and this exact image before each
+        # precise deletion; re-reading every image per tag held release.lock
+        # for most of an hour on a host with ~400 images (#1331).
         image_id, tag = candidate['image_id'], candidate['tag']
-        current, images = docker_snapshot(command)
+        current = container_snapshot(command)
         release.require(image_id not in {item.get('Image') for item in current}
             and image_id not in plan['protected_images'], 'retention_image_became_in_use')
-        release.require(any(image.get('Id') == image_id and tag in (image.get('RepoTags') or [])
-            for image in images), 'retention_image_tag_changed')
+        image = image_snapshot(image_id, command)
+        release.require(tag in (image.get('RepoTags') or []), 'retention_image_tag_changed')
         command(['image', 'rm', tag], environment=ENV, timeout=120)
         removed_tags.append(candidate)
     dangling_pruned = False
