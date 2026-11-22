@@ -399,18 +399,18 @@ def transport_directory(path):
     return path
 
 
-def evidence_bytes(path, *, root_owned=True):
+def evidence_bytes(path, *, root_owned=True, maximum=65536):
     """Bounded no-follow read of one original JSON file, refused if it changes underneath."""
     if root_owned:
         protected(path)
     before = path.lstat()
-    require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size <= 65536
+    require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size <= maximum
             and (before.st_uid in TRANSPORT_UIDS) and not before.st_mode & 0o022, 'backup_json_oversize')
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as stream:
         require(identity(os.fstat(stream.fileno())) == identity(before), 'backup_capture_evidence_changed')
-        raw = stream.read(65537)
-        require(len(raw) <= 65536 and identity(os.fstat(stream.fileno())) == identity(before)
+        raw = stream.read(maximum + 1)
+        require(len(raw) <= maximum and identity(os.fstat(stream.fileno())) == identity(before)
                 and identity(path.lstat()) == identity(before), 'backup_capture_evidence_changed')
     return raw
 
@@ -439,7 +439,9 @@ def transfer_evidence(prior, config, *, acknowledged=False):
         raw = evidence_bytes(prior/name)
         values[name], evidence[name] = unique_json(raw), hashlib.sha256(raw).hexdigest()
     for name in TRANSPORT_FILES:
-        raw = evidence_bytes(transfer/name, root_owned=False)
+        # The transport intent lists every file (~470 KB for 2,500 objects); same
+        # bound as retention's read of this file.
+        raw = evidence_bytes(transfer/name, root_owned=False, maximum=MAX_RETENTION_JSON)
         key = 'output/transfer/'+name
         values[key], evidence[key] = unique_json(raw), hashlib.sha256(raw).hexdigest()
     intent = values['intent.json']

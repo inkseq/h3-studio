@@ -522,7 +522,11 @@ class FailedTransferTests(unittest.TestCase):
             'operation_id': self.TRANSPORT,
             'phase': 'before_remote_write',
             'target': self.target,
-            'files': [],
+            # Real transport intents list every file (~470 KB on production).
+            'files': [
+                {'name': 'media/%064d.bin' % i, 'size_bytes': 1, 'sha256': 'a' * 64}
+                for i in range(1000)
+            ],
             'objects': 404,
             'bytes': 1,
         }
