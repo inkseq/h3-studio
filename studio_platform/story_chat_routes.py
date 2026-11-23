@@ -1098,10 +1098,9 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
         image_id = "image-" + request_id
         # Checked inside the attach transaction, under the lock recovery takes: a
         # charged picture never lands after its deadline or after its hold ended.
+        # A billing without attach_guard fails here, never attaches unfenced.
         guard = (
-            None
-            if held is None or not hasattr(charges, "attach_guard")
-            else charges.attach_guard(scope, reference, deadline)
+            None if held is None else charges.attach_guard(scope, reference, deadline)
         )
         for _attempt in range(PICTURE_COMMIT_TRIES):
             row = read(principal, project_id, "projects:write")

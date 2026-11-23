@@ -6,6 +6,7 @@ anything unproven stays open.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import time
 import unittest
 from unittest.mock import patch
@@ -617,13 +618,22 @@ class HoldRecoveryCoreTests(unittest.TestCase):
         self.assertEqual(self.f.totals(), (100, 20, 7))
         self.assertNotIn(self.scope.owner_id, "".join(logs.output))
 
+    def small_batches(self, size=3):
+        """Fetch `size` holds at a time, however the query's limit is passed."""
+        stack = ExitStack()
+        stack.enter_context(patch.object(recovery, "BATCH", size))
+        stack.enter_context(
+            patch.dict(recovery.stale_holds.__kwdefaults__, {"limit": size})
+        )
+        return stack
+
     def test_holds_it_cannot_prove_never_keep_newer_ones_waiting(self):
         for number in range(4):
             self.hold(f"request_bad{number}", input_hash="b" * 64)
         self.hold("request_dead1")
         self.hold("request_dead2")
         self.grow_old()
-        with patch.object(recovery, "BATCH", 3), self.assertLogs(recovery.__name__):
+        with self.small_batches(), self.assertLogs(recovery.__name__):
             counts = recovery.sweep(self.repo)
         self.assertEqual(counts, {"captured": 0, "released": 2, "left_open": 4})
         self.assertEqual(self.f.totals(), (100, 20, 9))
@@ -639,10 +649,10 @@ class HoldRecoveryCoreTests(unittest.TestCase):
         def run():
             # Each look at the time costs one tick: two holds per pass.
             return recovery.sweep(
-                self.repo, state, budget_s=2, clock=lambda: next(ticks)
+                self.repo, state, budget_s=1, clock=lambda: next(ticks)
             )
 
-        with patch.object(recovery, "BATCH", 3), self.assertLogs(recovery.__name__):
+        with self.small_batches(), self.assertLogs(recovery.__name__):
             passes = [run() for _ in range(4)]
         self.assertEqual(
             passes,
@@ -654,6 +664,28 @@ class HoldRecoveryCoreTests(unittest.TestCase):
             ],
         )
         self.assertEqual(self.f.totals(), (100, 20, 9))
+
+    def test_a_pass_with_no_time_left_still_moves_the_cursor_by_one(self):
+        for number in range(3):
+            self.hold(f"request_bad{number}", input_hash="b" * 64)
+        self.hold("request_dead1")
+        self.grow_old()
+        state = {}
+        with self.small_batches(2), self.assertLogs(recovery.__name__):
+            passes = [recovery.sweep(self.repo, state, budget_s=-1) for _ in range(4)]
+        self.assertEqual(passes[:3], [{**NOTHING, "left_open": 1}] * 3)
+        self.assertEqual(passes[3], {**NOTHING, "released": 1})
+
+    def test_count_says_when_it_stopped_before_the_newest_hold(self):
+        for number in range(3):
+            self.hold(f"request_dead{number}")
+        self.grow_old()
+        with self.small_batches(2):
+            partial = recovery.count(self.repo, budget_s=-1)
+            whole = recovery.count(self.repo)
+        self.assertEqual(partial, {**NOTHING, "released": 1, "complete": False})
+        self.assertEqual(whole, {**NOTHING, "released": 3, "complete": True})
+        self.assertEqual(self.terminals(), [])
 
     def test_a_request_that_settles_after_the_prefilter_is_left_alone(self):
         self.hold("request_own1")
@@ -710,11 +742,16 @@ class HoldRecoveryCoreTests(unittest.TestCase):
 
         before = rows()
         counts = recovery.count(self.repo)
-        self.assertEqual(counts, {"captured": 1, "released": 1, "left_open": 1})
+        self.assertEqual(
+            counts, {"captured": 1, "released": 1, "left_open": 1, "complete": True}
+        )
         self.assertEqual(rows(), before)
         self.assertEqual(self.terminals(), [])
         with self.assertLogs(recovery.__name__):
-            self.assertEqual(recovery.sweep(self.repo), counts)
+            self.assertEqual(
+                recovery.sweep(self.repo),
+                {"captured": 1, "released": 1, "left_open": 1},
+            )
 
     def test_a_busy_owner_is_left_for_a_later_pass_on_postgres(self):
         if self.repo.engine.dialect.name != "postgresql":

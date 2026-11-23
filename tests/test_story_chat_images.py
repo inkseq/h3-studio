@@ -112,6 +112,12 @@ class Billing:
         self.events.append(("release", reference, reason))
         self.state[reference] = "release"
 
+    def attach_guard(self, scope, reference, deadline):
+        def check(connection):
+            assert self.state.get(reference) == "open", reference
+
+        return check
+
 
 class StoryChatImageTests(unittest.TestCase):
     def setUp(self):

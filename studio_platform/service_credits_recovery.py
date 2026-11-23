@@ -37,6 +37,8 @@ SWEEP_SECONDS = 300
 BATCH = 200
 # A pass starts no new hold after this long; the next pass resumes there.
 PASS_BUDGET_SECONDS = 5.0
+# The read-only count may take longer (run it off-peak); it says if it stopped.
+COUNT_BUDGET_SECONDS = 120.0
 # Lock waits of one hold are bounded on PostgreSQL: a busy owner waits a pass.
 LOCK_TIMEOUT_MS = 2000
 START_KEY = {
@@ -243,24 +245,26 @@ def preview(repo, hold):
         return done.outcome
 
 
-def sweep(repo, state=None, *, budget_s=PASS_BUDGET_SECONDS, clock=time.monotonic):
-    """Settle each provably finished or dead hold once; one bad hold blocks no other.
+def _walk(repo, state, act, *, budget_s, clock):
+    """Act on old open holds in cursor order, within `budget_s`.
 
-    `state` keeps the cursor between passes ({"after": (created_at, id)}). A
-    pass starts no hold after `budget_s`; the next pass resumes after the last
-    hold it tried, and the one after the newest starts from the oldest again.
+    Always tries at least one hold, so a slow scan cannot stall the cursor.
+    Returns the counts and whether the walk reached the newest hold.
     """
-    state = {} if state is None else state
     deadline = clock() + budget_s
     counts = {"captured": 0, "released": 0, "left_open": 0}
+    tried = 0
     while True:
         with repo.engine.connect() as connection:
-            found = stale_holds(connection, repo.clock(), after=state.get("after"))
+            found = stale_holds(
+                connection, repo.clock(), after=state.get("after"), limit=BATCH
+            )
         for hold in found:
-            if clock() > deadline:
-                break
+            if tried and clock() > deadline:
+                return counts, False
+            tried += 1
             try:
-                outcome = settle(repo, hold)
+                outcome = act(repo, hold)
             except Exception as error:
                 # Unproven or busy: the hold waits for a later pass. Exception text
                 # may contain private values, so only a static code is logged.
@@ -272,29 +276,36 @@ def sweep(repo, state=None, *, budget_s=PASS_BUDGET_SECONDS, clock=time.monotoni
                 )
             counts[outcome or "left_open"] += 1
             state["after"] = (hold["created_at"], hold["id"])
-        else:
-            if len(found) < BATCH:
-                state["after"] = None  # Reached the newest: next pass from the oldest.
-            elif clock() <= deadline:
-                continue
-        break
+        if len(found) < BATCH:
+            state["after"] = None  # Reached the newest: next pass from the oldest.
+            return counts, True
+        if clock() > deadline:
+            return counts, False
+
+
+def sweep(repo, state=None, *, budget_s=PASS_BUDGET_SECONDS, clock=time.monotonic):
+    """Settle each provably finished or dead hold once; one bad hold blocks no other.
+
+    `state` keeps the cursor between passes ({"after": (created_at, id)}). A
+    pass starts no further hold after `budget_s`; the next pass resumes after
+    the last hold it tried, and the one after the newest starts from the oldest.
+    """
+    counts, _ = _walk(
+        repo, {} if state is None else state, settle, budget_s=budget_s, clock=clock
+    )
     if sum(counts.values()):
         _logger.info("service_hold_sweep %s", counts)
     return counts
 
 
-def count(repo, *, limit=10_000):
-    """Read-only: how many old open holds a pass would capture, release or leave."""
-    counts = {"captured": 0, "released": 0, "left_open": 0}
-    with repo.engine.connect() as connection:
-        found = stale_holds(connection, repo.clock(), limit=limit)
-    for hold in found:
-        try:
-            outcome = preview(repo, hold)
-        except Exception:
-            outcome = None
-        counts[outcome or "left_open"] += 1
-    return counts
+def count(repo, *, budget_s=COUNT_BUDGET_SECONDS, clock=time.monotonic):
+    """Read-only: how many old open holds a pass would capture, release or leave.
+
+    Walks every old open hold from the oldest, as passes do, until the newest or
+    `budget_s`; `complete` says which. Every settlement it tries is rolled back.
+    """
+    counts, complete = _walk(repo, {}, preview, budget_s=budget_s, clock=clock)
+    return {**counts, "complete": complete}
 
 
 class Sweeper:
