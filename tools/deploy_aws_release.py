@@ -17,13 +17,37 @@ COMMIT = re.compile(r'[0-9a-f]{40}\Z')
 COMMAND_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z')
 # The host helper's only stderr shape: one closed code and a fixed sentence.
 HOST_REFUSAL = re.compile(r'([a-z][a-z0-9_]{0,79}); preserve and inspect the original candidate/command\s')
-LOCK_BUSY = 'environment_release_lock_busy'
+# Reviewed helpers take release.lock once, before any host change, and report
+# a busy lock only with this code, so resubmitting the same commit is safe.
+LOCK_BUSY = 'environment_release_lock_busy_before_change'
+# Older installed helpers also used this code after the containers had switched
+# (#1302); it proves nothing about the host, so it is never retried blindly.
+LEGACY_LOCK_BUSY = 'environment_release_lock_busy'
 LOCK_RETRY_SECONDS = 60
+# Total time a staging deploy may spend queued behind release.lock. A daily
+# retention run holds it 12-13 minutes; keep the CI job timeout above
+# LOCK_QUEUE_SECONDS plus the polling timeout.
+LOCK_QUEUE_SECONDS = 1200
+IDENTIFIER = re.compile(r'[A-Za-z][A-Za-z0-9_.]{0,79}\Z')
 
 
 def host_code(invocation):
     found = HOST_REFUSAL.match(invocation.get('StandardErrorContent') or '')
     return found.group(1) if found else 'unknown'
+
+
+def error_name(error):
+    """A fixed identifier for a failed AWS call: the service error code or class.
+
+    Never the message, request ID or response body; those can carry account
+    or host details.
+    """
+    if isinstance(error, ClientError):
+        code = (error.response.get('Error') or {}).get('Code') if isinstance(error.response, dict) else None
+        if isinstance(code, str) and IDENTIFIER.match(code):
+            return code
+    name = type(error).__name__
+    return name if IDENTIFIER.match(name) else 'Exception'
 
 
 def deploy(commit, *, resume_command=None, frontend=False, target='production', promote=False,
@@ -55,8 +79,9 @@ def deploy(commit, *, resume_command=None, frontend=False, target='production', 
                 Parameters={'Commit': [commit]}, TimeoutSeconds=120, MaxConcurrency='1', MaxErrors='0',
                 Comment='Deploy independently approved Sixnine commit '+commit)
             submitted = response['Command']['CommandId']
-        except Exception:
-            raise RuntimeError('Submission outcome unknown; operator must reconcile the same commit before resubmission') from None
+        except Exception as error:
+            raise RuntimeError(f'Submission outcome unknown ({error_name(error)}); '
+                'operator must reconcile the same commit before resubmission') from None
         if not COMMAND_ID.fullmatch(submitted):
             raise RuntimeError('Deployment command response invalid; reconcile host state')
         return submitted
@@ -64,13 +89,16 @@ def deploy(commit, *, resume_command=None, frontend=False, target='production', 
     command_id = resume_command or submit()
     print(json.dumps({'state': 'deployment_command_pending', 'commit': commit, 'command_id': command_id}), flush=True)
     deadline = clock()+timeout
+    # Each before-change resubmission gets a fresh polling window, as long as
+    # that whole window still ends within the queueing cap.
+    queue_end = deadline+LOCK_QUEUE_SECONDS
     while clock() < deadline:
         try:
             invocation = api.get_command_invocation(CommandId=command_id, InstanceId=instance,
                                                     PluginName=plugin)
         except ClientError as error:
             if error.response.get('Error', {}).get('Code') != 'InvocationDoesNotExist':
-                raise RuntimeError('Command status unavailable; resume the same command ID') from None
+                raise RuntimeError(f'Command status unavailable ({error_name(error)}); resume the same command ID') from None
             sleep(5)
             continue
         status = invocation.get('Status')
@@ -93,15 +121,26 @@ def deploy(commit, *, resume_command=None, frontend=False, target='production', 
             return result
         if status in {'Cancelled', 'TimedOut', 'Failed', 'Cancelling'}:
             code = host_code(invocation) if status == 'Failed' else status.lower()
-            if code == LOCK_BUSY and target == 'staging' and clock()+LOCK_RETRY_SECONDS < deadline:
-                # The helper refused before any change: another release or a
-                # maintenance run holds release.lock. Queue behind it instead.
+            if code == LOCK_BUSY and target == 'staging' and clock()+LOCK_RETRY_SECONDS+timeout <= queue_end:
+                # The reviewed helper refused before any change: another release
+                # or the daily retention holds release.lock. Queue behind it.
                 print(json.dumps({'state': 'release_lock_busy_waiting', 'commit': commit}), flush=True)
                 sleep(LOCK_RETRY_SECONDS)
                 command_id = submit()
                 print(json.dumps({'state': 'deployment_command_pending', 'commit': commit,
                                   'command_id': command_id}), flush=True)
+                deadline = clock()+timeout
                 continue
+            if code == LOCK_BUSY:
+                # Production/promotion never resubmit on their own, and staging
+                # stops after the queueing cap; nothing on the host changed.
+                raise RuntimeError(f'Deployment did not complete ({code}); refused before any host change; '
+                    'rerun the same commit once release.lock is free')
+            if code == LEGACY_LOCK_BUSY:
+                # An older helper reports this after the host may already have
+                # switched; it is not "nothing happened", so do not resubmit.
+                raise RuntimeError(f'Deployment did not complete ({code}); the host may already run this commit; '
+                    'wait for release.lock, then reconcile and rerun the same commit')
             raise RuntimeError(f'Deployment did not complete ({code}); preserve host state and reconcile the same commit')
         if status not in {'Pending', 'InProgress', 'Delayed'}:
             raise RuntimeError('Unknown deployment status; resume the same command ID')
@@ -123,8 +162,9 @@ def main(argv=None):
     except (ValueError, RuntimeError) as error:
         print(str(error), file=sys.stderr)
         return 1
-    except Exception:
-        print('Deployment status unavailable; details suppressed; reconcile original command', file=sys.stderr)
+    except Exception as error:
+        print(f'Deployment status unavailable ({error_name(error)}); details suppressed; reconcile original command',
+            file=sys.stderr)
         return 1
 
 
