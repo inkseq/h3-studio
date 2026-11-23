@@ -13,6 +13,7 @@ from pathlib import Path
 import sys
 import tarfile
 import tempfile
+import time
 import types
 import unittest
 import shutil
@@ -688,6 +689,96 @@ class RetentionTests(unittest.TestCase):
                 for call in self.calls
             )
         )
+
+    def counted_maintain(self, *, apply=True):
+        """Run retention, returning the files hashed and archives unpacked."""
+        hashed, unpacked = [], []
+        checksum, validate = release.checksum, release.validate_image_archive
+
+        def counting_checksum(path):
+            hashed.append(Path(path))
+            return checksum(path)
+
+        def counting_validate(path, expected):
+            unpacked.append(Path(path))
+            return validate(path, expected)
+
+        with (
+            patch.object(release, 'checksum', counting_checksum),
+            patch.object(release, 'validate_image_archive', counting_validate),
+        ):
+            retention.maintain_locked(
+                self.root, apply=apply, api=self.api, command=self.command
+            )
+        return hashed, unpacked
+
+    def kept_archives(self):
+        return [
+            self.root / 'releases' / commit / 'image.tar.gz'
+            for commit in (self.current, self.previous, *self.extras)
+        ]
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux ctime/permission contract')
+    def test_daily_run_reuses_verified_kept_bundles_but_hashes_every_candidate(self):
+        memo = self.root / retention.VERIFIED
+        with patch.object(retention, 'SETTLE_NS', -(10**19)):
+            hashed, unpacked = self.counted_maintain(apply=False)
+            self.assertFalse(memo.exists())  # A dry run never writes the memo.
+            hashed, unpacked = self.counted_maintain()
+            self.assertTrue(set(self.kept_archives()) <= set(hashed))
+            self.assertTrue(set(self.kept_archives()) <= set(unpacked))
+            self.assertFalse((self.root / 'releases' / self.old).exists())
+            value = json.loads(memo.read_text())
+            self.assertEqual(len(value['images']), len(self.kept_archives()))
+            # Tomorrow: a complete incoming duplicate of a kept commit is a
+            # deletion candidate and must still be hashed byte for byte.
+            duplicate = self.root / 'incoming' / self.current
+            shutil.copytree(self.root / 'releases' / self.current, duplicate)
+            hashed, unpacked = self.counted_maintain()
+        self.assertFalse(set(self.kept_archives()) & set(hashed))
+        self.assertFalse(set(self.kept_archives()) & set(unpacked))
+        self.assertIn(duplicate / 'image.tar.gz', hashed)
+        self.assertFalse(duplicate.exists())
+        self.assertTrue((self.root / 'releases' / self.current).is_dir())
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux ctime/permission contract')
+    def test_rewritten_kept_file_is_hashed_again_even_with_its_old_mtime(self):
+        with patch.object(retention, 'SETTLE_NS', -(10**19)):
+            self.counted_maintain()
+            archive = self.root / 'releases' / self.current / 'image.tar.gz'
+            before = archive.stat()
+            time.sleep(0.05)
+            archive.write_bytes(archive.read_bytes())
+            os.utime(archive, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(archive.stat().st_mtime_ns, before.st_mtime_ns)
+            hashed, unpacked = self.counted_maintain()
+        self.assertEqual(
+            [path for path in hashed if path in self.kept_archives()], [archive]
+        )
+        # Same verified bytes, so the archive closure itself is not unpacked.
+        self.assertEqual(unpacked, [])
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux ctime/permission contract')
+    def test_unprotected_or_malformed_memo_is_ignored_and_never_trusted(self):
+        memo = self.root / retention.VERIFIED
+        with patch.object(retention, 'SETTLE_NS', -(10**19)):
+            self.counted_maintain()
+            value = json.loads(memo.read_text())
+            forged = {key: '0' * 64 for key in value['files']}
+            memo.write_text(json.dumps({**value, 'files': forged}))
+            memo.chmod(0o666)
+            hashed, _ = self.counted_maintain(apply=False)
+            self.assertTrue(set(self.kept_archives()) <= set(hashed))
+            memo.chmod(0o644)
+            memo.write_text('{"version": 1, "files": [], "images": {}}')
+            hashed, _ = self.counted_maintain(apply=False)
+            self.assertTrue(set(self.kept_archives()) <= set(hashed))
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux ctime/permission contract')
+    def test_files_changed_just_before_the_run_are_not_remembered(self):
+        self.counted_maintain()
+        value = json.loads((self.root / retention.VERIFIED).read_text())
+        self.assertEqual(value['files'], {})
 
     @unittest.skipUnless(
         os.name == 'posix', 'Linux ten-cycle real fixture deletion contract'

@@ -39,9 +39,20 @@ def deploy(commit, *, root=release.ROOT, api=None):
     import fcntl
     with (root / 'release.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        result = fetch(commit, root, api=api)
-        release.post_release_retention(root)
-        return result
+        return _deploy(commit, root, api)
+
+
+def deploy_locked(commit, *, root=release.ROOT, api=None):
+    """Same deployment; the caller already holds release.lock (#1302)."""
+    release.require(isinstance(commit, str) and release.SHA.fullmatch(commit), 'invalid_frontend_commit')
+    frontend_release.protected_directory(root)
+    return _deploy(commit, root, api)
+
+
+def _deploy(commit, root, api):
+    result = fetch(commit, root, api=api)
+    release.post_release_retention(root)
+    return result
 
 
 def main(argv=None):

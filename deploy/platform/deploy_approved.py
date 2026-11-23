@@ -32,26 +32,41 @@ def deploy(commit, *, root=release.ROOT):
     import fcntl
     with (root/'release.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        state_file = root/'release-state.json'
-        release.regular(state_file, root_owned=True, maximum=16384)
-        state = json.loads(state_file.read_text())
-        # Routine CI cannot provision passwords or publish an uninitialized site.
-        current = state.get('current')
-        release.require(isinstance(current, str) and bool(release.SHA.fullmatch(current)),
-                        'first_release_requires_independent_operator_bootstrap')
-        release.require(state.get('pending') in (None, commit), 'another_release_requires_reconciliation')
-        # Legacy/unknown lifecycles still block before downloading. A v2
-        # execution pin is rechecked against the approved target in apply_locked.
-        migration = release.migration_deployment_enabled(root)
-        if not migration:
-            release.gpu_deployment_context(root)
-        fetch_release_s3.fetch(commit, root=root)
-        if migration:
-            release.migration_helper().fetch(root, commit)
-        # Both download and apply stay under the same host lock. The root
-        # approval file is checked again while copying the incoming bundle.
-        release.apply_locked(root, commit)
-        release.post_release_retention(root)
+        _deploy(commit, root)
+
+
+def deploy_locked(commit, *, root=release.ROOT):
+    """Same deployment; the caller already holds release.lock (#1302).
+
+    environment_release holds one lock for its whole run, so a busy lock is only
+    ever reported before the host changed.
+    """
+    release.require(bool(release.SHA.fullmatch(commit)), 'invalid_commit')
+    release.check_host(root)
+    _deploy(commit, root)
+
+
+def _deploy(commit, root):
+    state_file = root/'release-state.json'
+    release.regular(state_file, root_owned=True, maximum=16384)
+    state = json.loads(state_file.read_text())
+    # Routine CI cannot provision passwords or publish an uninitialized site.
+    current = state.get('current')
+    release.require(isinstance(current, str) and bool(release.SHA.fullmatch(current)),
+                    'first_release_requires_independent_operator_bootstrap')
+    release.require(state.get('pending') in (None, commit), 'another_release_requires_reconciliation')
+    # Legacy/unknown lifecycles still block before downloading. A v2
+    # execution pin is rechecked against the approved target in apply_locked.
+    migration = release.migration_deployment_enabled(root)
+    if not migration:
+        release.gpu_deployment_context(root)
+    fetch_release_s3.fetch(commit, root=root)
+    if migration:
+        release.migration_helper().fetch(root, commit)
+    # Both download and apply stay under the same host lock. The root
+    # approval file is checked again while copying the incoming bundle.
+    release.apply_locked(root, commit)
+    release.post_release_retention(root)
 
 
 def main(argv=None):

@@ -169,6 +169,15 @@ immediately with `retention_release_lock_busy` instead of waiting.
 The service uses bounded memory/CPU and idle I/O. No application
 bundle may install this helper, policy, service or timer.
 
+`environment_release.py` takes release.lock once, before it writes approvals or
+the intent, and holds it through both deployers and the final post-install
+retention (#1302). A scheduled run therefore waits for the whole release, and a
+release that finds the lock busy is refused with
+`environment_release_lock_busy_before_change` before anything on the host
+changed, so the CI wrapper may queue and resubmit the same commit. The older
+code `environment_release_lock_busy` could follow a container switch and is
+never resubmitted automatically.
+
 A cleanup error emits `retention_skipped_preserving_healthy_release` and leaves
 the healthy install/status intact. Inspect the dry-run receipt; do not retry a
 successful release or reconcile GPU/provider operations to repair cleanup.
@@ -188,3 +197,22 @@ The local ten-cycle fixture checks actual Linux deletion, duplicate removal,
 bounded installed bundle size and current/previous rollback retention. It is
 not ten real host deployments. Track the actual longitudinal observation and
 one staging fresh deploy/rollback rehearsal separately in #286.
+
+## Verified memo for kept bundles
+
+Re-verifying every kept bundle each day (each platform archive hashed twice in
+plan and once more in apply, plus a full gunzip) took 12-13
+minutes at the service caps. Successful applies now write root-protected
+`retention-verified.json`: file digests keyed by device, inode, mode, link
+count, size, mtime and ctime, and image closures keyed by the approved archive
+digest. Installed platform bundles reuse a digest (for the keep decision and
+kept-bundle checks) only for the identical stat identity; any write through
+the filesystem changes ctime, which callers cannot set. Files changed within
+two seconds of the run are not remembered. An image closure is reused only
+after the archive digest was proven again, so it is the same pure check on the
+same bytes. Deletion candidates never use the memo: plan,
+apply and delete still hash every byte. The memo holds only entries used by the
+last run; a missing, unprotected or malformed memo is ignored and everything is
+verified again. Dry runs read it but never write it. What it gives up is the
+daily re-read that would notice silent media corruption of a kept bundle; the
+release and rollback tools still verify every checksum before they use one.

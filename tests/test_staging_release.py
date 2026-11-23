@@ -1,6 +1,7 @@
 """Synthetic environment/isolation and artifact-promotion contracts; no AWS/GPU."""
 
 import copy
+from contextlib import ExitStack
 import io
 import json
 import os
@@ -244,7 +245,7 @@ class CandidateTests(unittest.TestCase):
                         'frontend_requires_matching_deployed_api'
                     ),
                 ),
-                patch.object(host.deploy_frontend, 'deploy') as deploy,
+                patch.object(host.deploy_frontend, 'deploy_locked') as deploy,
                 patch.object(host, 'retention_intent') as pin,
                 self.assertRaisesRegex(
                     host.release.ReleaseError, 'matching_deployed_api'
@@ -336,7 +337,12 @@ class CandidateTests(unittest.TestCase):
                 host.release.ReleaseError('private-path /srv/x'),
                 'environment_release_failed',
             ),
-            (BlockingIOError('private-path'), 'environment_release_lock_busy'),
+            (
+                host.release.ReleaseError(host.LOCK_BUSY_BEFORE_CHANGE),
+                'environment_release_lock_busy_before_change',
+            ),
+            # Any other busy resource is not the up-front release lock.
+            (BlockingIOError('private-path'), 'environment_release_failed'),
             (RuntimeError('private-provider-payload'), 'environment_release_failed'),
         ):
             output = io.StringIO()
@@ -398,8 +404,8 @@ class CandidateTests(unittest.TestCase):
                     side_effect=lambda p, **kw: p.mkdir(exist_ok=True),
                 ),
                 patch.object(host.release, 'regular'),
-                patch.object(host.deploy_approved, 'deploy') as platform,
-                patch.object(host.deploy_frontend, 'deploy') as frontend,
+                patch.object(host.deploy_approved, 'deploy_locked') as platform,
+                patch.object(host.deploy_frontend, 'deploy_locked') as frontend,
             ):
                 first = host.run('staging', COMMIT, root=root, api=api)
                 platform.assert_called_once_with(COMMIT, root=root)
@@ -439,6 +445,97 @@ class CandidateTests(unittest.TestCase):
                 ):
                     host.run('production', COMMIT, root=root, api=api)
                 self.assertEqual(platform.call_count, 2)
+
+    def staged_run(self, root, **patches):
+        """Run a staging release against real flock on a synthetic root."""
+        with (
+            patch.object(
+                host.deployment_target,
+                'host',
+                return_value=dict(target.profile('staging'), instance_id=INSTANCE),
+            ),
+            patch.object(host, 'publication', return_value=publication()),
+            patch.object(host, 'approvals'),
+            patch.object(host, 'frontend_preflight'),
+            patch.object(host.release, 'post_release_retention') as retention,
+            patch.object(host.release, 'regular'),
+        ):
+            with ExitStack() as stack:
+                for name, value in patches.items():
+                    module, attribute = name.split('__')
+                    stack.enter_context(
+                        patch.object(getattr(host, module), attribute, value)
+                    )
+                result = host.run('staging', COMMIT, root=root, api=Mock())
+        return result, retention
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux flock contract')
+    def test_one_lock_is_held_from_preflight_through_final_retention(self):
+        import fcntl
+
+        seen = []
+
+        def busy(step):
+            def probe(*args, **kwargs):
+                # What the daily retention timer does: try the same lock file.
+                with (root / 'release.lock').open('a') as other:
+                    try:
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        seen.append((step, 'free'))
+                    except BlockingIOError:
+                        seen.append((step, 'held'))
+
+            return probe
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            _, retention = self.staged_run(
+                root,
+                deploy_approved__deploy_locked=Mock(side_effect=busy('platform')),
+                deploy_frontend__deploy_locked=Mock(side_effect=busy('frontend')),
+            )
+            # The final step runs under the same lock, after the intent completes.
+            retention.assert_called_once_with(root)
+            intent = json.loads((root / 'environment-release-intent.json').read_text())
+            self.assertEqual(intent['state'], 'completed')
+        self.assertEqual(seen, [('platform', 'held'), ('frontend', 'held')])
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux flock contract')
+    def test_busy_lock_is_refused_before_any_host_change(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            platform, frontend = Mock(), Mock()
+            with (root / 'release.lock').open('a') as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(
+                    host.release.ReleaseError,
+                    'environment_release_lock_busy_before_change',
+                ):
+                    self.staged_run(
+                        root,
+                        deploy_approved__deploy_locked=platform,
+                        deploy_frontend__deploy_locked=frontend,
+                    )
+            platform.assert_not_called()
+            frontend.assert_not_called()
+            self.assertFalse((root / 'environment-release-intent.json').exists())
+
+    def test_older_installed_deployers_are_refused_before_taking_the_lock(self):
+        legacy = types.SimpleNamespace(deploy=Mock())
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            with (
+                patch.object(host, 'deploy_approved', legacy),
+                self.assertRaisesRegex(
+                    host.release.ReleaseError,
+                    'release_root_helpers_need_reviewed_update',
+                ),
+            ):
+                self.staged_run(root)
+            legacy.deploy.assert_not_called()
+            self.assertFalse((root / 'release.lock').exists())
 
     def test_full_tuple_retention_pin_resumes_only_original_unknown_operation(self):
         value = publication()
