@@ -40,6 +40,7 @@ class SpeechRequest:
         self.attach_key = "speech-v1:attach:" + body.request_id
         self.public = public_input(body, text)
         self.binding, self.held, self.charged = None, None, False
+        self.deadline = None
 
     def read(self):
         return self.app.state.authorized_project(
@@ -259,6 +260,8 @@ class SpeechRequest:
         else:
             fail("document_version_conflict", 409, nothing_charged=True)
         if charged:
+            # The ledger clock, the same one recovery measures the hold's age on.
+            self.deadline = self.repo.clock() + service_credits.ATTACH_DEADLINE_SECONDS
             self.held = self.money(service_credits.service_hold)
             if self.held is None:
                 fail("speech_outcome_unconfirmed")
@@ -316,6 +319,14 @@ class SpeechRequest:
 
     def attach(self, asset_id, title, provenance):
         for _ in range(3):
+            if self.deadline is not None and self.repo.clock() > self.deadline:
+                # Recovery may settle this hold from now on: never deliver late.
+                released = self.release("stale_unattached")
+                fail(
+                    "speech_store_failed",
+                    502,
+                    **({"nothing_charged": True} if released else {}),
+                )
             try:
                 row = self.read()
                 self.app.state.guided.mutate(

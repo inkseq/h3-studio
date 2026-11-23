@@ -802,7 +802,12 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
 
         from .credits import CreditError
         from .guided import receipts
-        from .story_chat_images import RELEASE_REASON, input_hash, older_settings_in_use
+        from .story_chat_images import (
+            RELEASE_REASON,
+            attach_deadline,
+            input_hash,
+            older_settings_in_use,
+        )
 
         def credit_fail(error):
             _fail(error.code, error.status, **getattr(error, "data", {}))
@@ -920,7 +925,7 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
 
         # The original request's charging decision is final: a request that started while
         # charging was off is never charged later, and a charged one is always settled.
-        held = None
+        held, deadline = None, attach_deadline(app.state.repository)
         if (
             original is not None
             and original["charged"]
@@ -1088,6 +1093,10 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
             raise
         image_id = "image-" + request_id
         for _attempt in range(PICTURE_COMMIT_TRIES):
+            if held is not None and app.state.repository.clock() > deadline:
+                # Recovery may settle this hold from now on: never deliver late.
+                release("stale_unattached")
+                _fail("image_upstream_timeout", 504, nothing_charged=True)
             row = read(principal, project_id, "projects:write")
             project = row["payload"]
             chat = chat_of(project)

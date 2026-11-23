@@ -485,6 +485,13 @@ def input_hash(
     ).hexdigest()
 
 
+def attach_deadline(repo):
+    """Ledger-clock time after which a charged picture request must not attach."""
+    from .service_credits import ATTACH_DEADLINE_SECONDS
+
+    return repo.clock() + ATTACH_DEADLINE_SECONDS
+
+
 class ServiceCreditBilling:
     """The audited story-image credit primitive (#463/#464): hold, capture, release.
 
@@ -561,6 +568,7 @@ __all__ = [
     "GeminiImageClient",
     "ServiceCreditBilling",
     "RELEASE_REASON",
+    "attach_deadline",
     "input_hash",
     "attach_actions",
     "configured_image_client",

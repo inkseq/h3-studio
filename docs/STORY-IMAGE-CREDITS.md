@@ -36,9 +36,13 @@ Release reasons are provider_failed, provider_timeout_possible_output, card_miss
 version_conflict, store_failed, stale_unattached. Unknown commit/capture outcomes must
 be read back using the original identity; never blindly release or call Google again.
 
-There is no automatic stale timeout. Any later stale-release route must fence the
-original operation from attaching after release; age alone does not prove a live
-provider request is gone. Keep unattached uploads for normal reconciliation.
+Stale holds (pictures and voice) are settled by `service_credits_recovery`, run from
+the controller heartbeat. A hold older than STALE_AFTER_SECONDS is captured when its
+original attachment receipt verifies and released as stale_unattached when the request
+left no attachment; evidence it cannot confirm leaves the hold open. Age alone does
+not prove a live provider request is gone, so the original operation is fenced first:
+a charged request refuses to attach after ATTACH_DEADLINE_SECONDS on the ledger clock,
+well before recovery may act. Keep unattached uploads for normal reconciliation.
 
 Admin pricing GET adds image_credits (null if unpriced) and recommended_image_credits5.
 Its existing audited/CAS PUT accepts image_credits as a positive integer. Publishing

@@ -1416,11 +1416,15 @@ def main(argv=None):
         from .workflow_retention import Sweeper
 
         history = Sweeper(repo)
+        from .service_credits_recovery import Sweeper as HoldSweeper
+
+        stale_holds = HoldSweeper(repo)
 
         def heartbeat(active):
             progress.beat(active)
             stop_list.beat()
             history.sweep_if_due()
+            stale_holds.sweep_if_due()
 
         try:
             if threading.current_thread() is threading.main_thread():
