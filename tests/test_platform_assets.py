@@ -34,7 +34,7 @@ from studio_platform.storage import (
 )
 from studio_platform.storage_asset_journal import receipts, quotas
 from studio_platform.storage_multipart import MultipartOutcomeUnknown
-from test_platform_storage import OfflineTest, config
+from test_platform_storage import FakeS3, OfflineTest, config
 from test_platform_storage_multipart import FakeMultipartS3, ProcessStopped
 
 MIB = 1024 * 1024
@@ -560,6 +560,184 @@ class AssetTests(OfflineTest):
             "platform_asset_upload_receipts", inspect(engine).get_table_names()
         )
         self.assertEqual(service.usage("owner")["accounted_bytes"], len(raw))
+
+
+class StoreCallTests(OfflineTest):
+    """#1192: what one upload costs the object store and the journal on R2."""
+
+    def setUp(self):
+        super().setUp()
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.engine = create_engine("sqlite:///" + (self.root / "assets.db").as_posix())
+        self.addCleanup(self.engine.dispose)
+        self.fake = FakeS3(config())
+        self.store = S3ObjectStore(config(), client=self.fake)
+        self.service = self.make_service()
+
+    def make_service(self):
+        service = AssetService(self.engine, self.store, self.root, max_bytes=2 * MIB)
+        self.saves, save = [], service.journal._save
+
+        def counted(receipt, **options):
+            self.saves.append({r: s["phase"] for r, s in receipt["objects"].items()})
+            return save(receipt, **options)
+
+        service.journal._save = counted
+        return service
+
+    def upload(self):
+        return self.service.upload(
+            "owner", "project", io.BytesIO(png()), "a.png", client_asset_id="c1"
+        )
+
+    def ops(self, name):
+        return sum(op == name for op, _ in self.fake.calls)
+
+    def phases(self, ident):
+        objects = self.service.journal.get("owner", ident)["objects"]
+        return {role: spec["phase"] for role, spec in objects.items()}
+
+    def test_a_small_picture_is_four_puts_four_heads_and_nine_saves(self):
+        # Before: 4 puts, 8 heads, 8 full reads and 14 saves (each object read
+        # back after its put and again before the scratch copies were removed).
+        result = self.upload()
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(
+            (self.ops("put"), self.ops("head"), self.ops("get")), (4, 4, 0)
+        )
+        self.assertEqual(len(self.saves), 9)
+        receipt = self.service.journal.get("owner", result["id"])
+        self.assertEqual(receipt["scratch_cleanup"]["phase"], "complete")
+        self.assertFalse((self.root / "asset-staging" / result["id"]).exists())
+        stored = self.service.get("owner", result["id"])
+        for role, spec in receipt["objects"].items():
+            self.assertEqual(spec["phase"], "verified")
+            self.assertEqual(stored[role]["sha256"], spec["sha256"])
+            body = self.fake.objects[spec["key"]]["body"]
+            self.assertEqual(hashlib.sha256(body).hexdigest(), spec["sha256"])
+        # Every intent is saved before its put; nothing is put twice.
+        self.assertEqual(self.saves[3]["original"], "putting")
+        self.assertEqual(
+            self.saves[4],
+            {
+                "original": "verified",
+                "model": "putting",
+                "thumb": "putting",
+                "preview": "putting",
+            },
+        )
+
+    def corrupt_kept_bytes(self, filename):
+        # A store that ignores Content-MD5 and keeps other bytes: its ETag is
+        # then the MD5 of what it kept, which is not ours.
+        put = self.fake.put_object
+
+        def put_object(**kwargs):
+            if not kwargs["Key"].endswith(filename):
+                return put(**kwargs)
+            kwargs.pop("ContentMD5")
+            body = bytearray(kwargs["Body"].read())
+            body[-1] ^= 1
+            return put(**{**kwargs, "Body": io.BytesIO(bytes(body))})
+
+        self.fake.put_object = put_object
+
+    def test_kept_bytes_that_differ_are_still_refused(self):
+        for filename in ("source.png", "thumb-v1.webp"):
+            with self.subTest(filename=filename):
+                self.setUp()
+                self.corrupt_kept_bytes(filename)
+                with self.assertRaises(IntegrityError):
+                    self.upload()
+                asset = self.service.list("owner", "project")[0]
+                self.assertEqual(asset["status"], "storage_unknown")
+                role = "original" if filename == "source.png" else "thumb"
+                self.assertEqual(self.phases(asset["id"])[role], "verifying")
+                self.assertGreaterEqual(self.ops("get"), 1)  # Fell back to a read.
+
+    def test_a_head_that_disagrees_is_refused_without_a_read(self):
+        for field, value in (("ContentLength", 1), ("Metadata", {"sha256": "0" * 64})):
+            with self.subTest(field=field):
+                self.setUp()
+                head = self.fake.head_object
+
+                def head_object(**kwargs):
+                    return {**head(**kwargs), field: value}
+
+                self.fake.head_object = head_object
+                with self.assertRaises(IntegrityError):
+                    self.upload()
+                self.assertEqual(self.ops("get"), 0)
+                self.assertEqual(self.ops("put"), 1)  # Its copies were never put.
+
+    def test_an_etag_that_is_not_our_md5_falls_back_to_a_full_read(self):
+        # For example a store encrypting with its own keys: proven by reading.
+        head = self.fake.head_object
+        self.fake.head_object = lambda **kwargs: {
+            **head(**kwargs),
+            "ETag": '"opaque-etag"',
+        }
+        self.assertEqual(self.upload()["status"], "ready")
+        self.assertEqual((self.ops("put"), self.ops("get")), (4, 4))
+
+    def test_bytes_damaged_on_the_way_are_never_kept_or_retried(self):
+        put = self.fake.put_object
+
+        def damaged(**kwargs):
+            body = bytearray(kwargs["Body"].read())
+            body[0] ^= 1
+            return put(**{**kwargs, "Body": io.BytesIO(bytes(body))})
+
+        self.fake.put_object = damaged
+        with self.assertRaises(StorageWriteUncertain):
+            self.upload()
+        self.assertEqual(self.fake.objects, {})  # Refused as a bad digest.
+        asset = self.service.list("owner", "project")[0]
+        self.assertEqual(asset["status"], "storage_unknown")
+        self.fake.put_object = put
+        with self.assertRaises(ObjectNotFound):
+            self.make_service().resume("owner", asset["id"])
+        self.assertEqual(self.ops("put"), 1)
+
+    def test_a_stop_before_the_original_is_saved_verified_reads_it_back(self):
+        # The original's verified state rides on the copies' intent save. A
+        # stop before that save leaves it putting, so recovery reads it back.
+        save = self.service.journal._save
+
+        def stop_at_intents(receipt, **options):
+            if receipt["objects"].get("thumb", {}).get("phase") == "putting":
+                raise ProcessStopped()
+            return save(receipt, **options)
+
+        self.service.journal._save = stop_at_intents
+        with self.assertRaises(ProcessStopped):
+            self.upload()
+        ident = self.service.list("owner", "project")[0]["id"]
+        self.assertEqual(self.phases(ident)["original"], "putting")
+        self.assertEqual((self.ops("put"), self.ops("get")), (1, 0))
+        resumed = self.make_service()
+        result = resumed.reconcile("owner", ident, interrupted=True)
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(self.ops("put"), 4)  # The original was not put again.
+        self.assertEqual(self.ops("get"), 1)  # Only the original was read back.
+
+    def test_a_later_cleanup_verifies_every_object_again(self):
+        # Skipping the second check is only for this request's own objects.
+        with mock.patch(
+            "studio_platform.scratch_retention.remove_manifest",
+            side_effect=OSError("disk busy"),
+        ):
+            result = self.upload()
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(self.ops("get"), 0)
+        receipt = self.service.journal.get("owner", result["id"])
+        self.assertEqual(receipt["scratch_cleanup"]["phase"], "pending")
+        self.service.reconcile("owner", result["id"])
+        receipt = self.service.journal.get("owner", result["id"])
+        self.assertEqual(receipt["scratch_cleanup"]["phase"], "complete")
+        self.assertEqual((self.ops("head"), self.ops("get")), (8, 4))
 
 
 if __name__ == "__main__":

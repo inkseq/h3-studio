@@ -16,7 +16,7 @@ import uuid
 from sqlalchemy import Column, Float, MetaData, String, Table, Text, delete, select
 
 from . import media
-from .asset_objects import write_objects
+from .asset_objects import confirm_put, digest_for_put, write_objects
 from .asset_source_preparation import AssetSourcePreparation
 from .media_renditions import (
     ASSET_OBJECT_ROLES,
@@ -286,7 +286,7 @@ class AssetService(AssetSourcePreparation):
                 retained += info.st_size
         return retained
 
-    def _release(self, receipt, *, renditions=False):
+    def _release(self, receipt, *, renditions=False, fresh=frozenset()):
         uncertain = {"putting", "put_unknown", "verifying", "multipart"}
         if any(s.get("phase") in uncertain for s in receipt["objects"].values()):
             retained = receipt["reserved"]
@@ -297,11 +297,11 @@ class AssetService(AssetSourcePreparation):
                 for role in ASSET_OBJECT_ROLES
             )
         self.journal.release(receipt, retained, renditions=renditions)
-        self._cleanup_after_release(receipt, renditions=renditions)
+        self._cleanup_after_release(receipt, renditions=renditions, fresh=fresh)
 
-    def _cleanup_after_release(self, receipt, *, renditions=False):
+    def _cleanup_after_release(self, receipt, *, renditions=False, fresh=frozenset()):
         try:
-            self._cleanup_ready(receipt, renditions=renditions)
+            self._cleanup_ready(receipt, renditions=renditions, fresh=fresh)
         except Exception:
             # Cleanup is after acceptance: never report a ready upload as failed
             # or invite a duplicate submission because retained scratch remains.
@@ -320,7 +320,8 @@ class AssetService(AssetSourcePreparation):
             return
         self._cleanup_after_release(receipt)
 
-    def _cleanup_ready(self, receipt, *, renditions=False):
+    def _cleanup_ready(self, receipt, *, renditions=False, fresh=frozenset()):
+        """fresh: keys this request verified under the same lock (#1192)."""
         if (
             not isinstance(self.store, S3ObjectStore)
             or self.store.config.provider != "r2"
@@ -346,7 +347,8 @@ class AssetService(AssetSourcePreparation):
                 )
             ):
                 raise IntegrityError("r2_asset_scratch_evidence_mismatch")
-            self._verify_stored(spec)
+            if spec["key"] not in fresh:
+                self._verify_stored(spec)
         directory = self._stage(receipt)
         remote_bytes = sum(spec["size_bytes"] for spec in receipt["objects"].values())
         if cleanup is None:
@@ -620,8 +622,8 @@ class AssetService(AssetSourcePreparation):
         )
         return specs
 
-    def _verify_stored(self, spec):
-        info = self.store.stat(spec["key"])
+    def _verify_stored(self, spec, info=None):
+        info = self.store.stat(spec["key"]) if info is None else info
         if (
             info.size_bytes != spec["size_bytes"]
             or info.content_type != spec["content_type"]
@@ -641,16 +643,19 @@ class AssetService(AssetSourcePreparation):
             info.version_id,
         )
 
-    def _write_object(self, receipt, role, *, interrupted=False, renditions=False):
+    def _write_object(
+        self, receipt, role, *, interrupted=False, renditions=False, defer_save=False
+    ):
+        """Returns the verified key; defer_save leaves that state to the caller."""
         if renditions and role not in RENDITIONS:
             raise AssetConflict("rendition_original_identity_changed")
         save = self.journal.save_renditions if renditions else self.journal.save
         spec = receipt["objects"][role]
         if spec["phase"] == "verified":
             self._verify_stored(spec)
-            return
+            return spec["key"]
         path = self._file(receipt, spec["filename"])
-        size, checksum = self._digest(path)
+        size, checksum, md5 = digest_for_put(self, path)
         if size != spec["size_bytes"] or checksum != spec["sha256"]:
             raise IntegrityError("素材暂存副本已变化，不会提交不同内容")
         if self.multipart and size > self.store.config.max_single_put_bytes:
@@ -702,10 +707,10 @@ class AssetService(AssetSourcePreparation):
                     ),
                     phase="putting",
                 )
-                save(receipt)
+                save(receipt)  # Intent committed before the object write.
                 try:
                     with path.open("rb") as source:
-                        self.store.put(
+                        written = self.store.put(
                             spec["key"],
                             source,
                             content_type=spec["content_type"],
@@ -713,18 +718,20 @@ class AssetService(AssetSourcePreparation):
                             expected_sha256=checksum,
                         )
                 except ObjectAlreadyExists:
-                    pass
+                    written = None  # Not ours to vouch for: read back in full.
                 except Exception:
                     spec["phase"] = "put_unknown"
                     save(receipt)
                     raise StorageWriteUncertain(spec["key"]) from None
-                spec["phase"] = "verifying"
-                save(receipt)
-            # Unknown outcomes only read back the existing key. Never new-key retry.
-            result = self._verify_stored(spec)
+                spec["phase"] = "verifying"  # Unsaved: recovery reads back either.
+                result = confirm_put(self, spec, written, md5)
+            else:  # Unknown outcomes only read back the existing key, never retry.
+                result = self._verify_stored(spec)
         receipt["asset"][role] = asdict(result)
         spec["phase"] = "verified"
-        save(receipt)
+        if not defer_save:
+            save(receipt)
+        return spec["key"]
 
     def _run(self, receipt, *, interrupted=False):
         with self._operation(receipt["id"]):
@@ -733,9 +740,12 @@ class AssetService(AssetSourcePreparation):
     def _run_locked(self, receipt, *, interrupted=False, timing=None):
         phase = timing.phase if timing is not None else _untimed
         try:
-            receipt["asset"].update(status="validating")
-            receipt["asset"].pop("error", None)
-            self.journal.save(receipt)
+            state = receipt["asset"]
+            if state["status"] != "validating" or "error" in state:
+                # Not for a fresh upload: the prepare save still fences first.
+                state.update(status="validating")
+                state.pop("error", None)
+                self.journal.save(receipt)
             if not receipt.get("prepared"):
                 waited = time.perf_counter()
                 with media.PROCESSING_ADMISSION.acquire(
@@ -752,10 +762,10 @@ class AssetService(AssetSourcePreparation):
                             self._prepare_artifact_frame(receipt)
                         self._prepare(receipt)
             with phase("store"):
-                write_objects(self, receipt, interrupted=interrupted)
+                fresh = write_objects(self, receipt, interrupted=interrupted)
             receipt["asset"]["status"] = "ready"
             with phase("finish"):
-                self.journal.save(receipt)
+                self.journal.save(receipt)  # Also the last objects' verified state.
         except Exception as error:
             uncertain = any(
                 s["phase"] in {"putting", "put_unknown", "verifying", "multipart"}
@@ -779,7 +789,7 @@ class AssetService(AssetSourcePreparation):
             self.journal.save(receipt)
             self._release(receipt)
             raise
-        self._release(receipt)
+        self._release(receipt, fresh=fresh or frozenset())
         return self.public(receipt["asset"])
 
     def resume(self, owner, asset_id):
