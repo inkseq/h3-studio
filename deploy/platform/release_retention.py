@@ -125,6 +125,92 @@ def identity(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns)
 
 
+VERIFIED = 'retention-verified.json'
+# Only files whose last change is this much older than the run are remembered,
+# so a write in the same timestamp tick as the hash cannot hide (racy-git rule).
+SETTLE_NS = 2 * 10**9
+FILE_KEY = re.compile(r'\d{1,20}(?::\d{1,20}){6}\Z')
+
+
+class Verified:
+    """Root-protected memo of content checks that KEPT bundles already passed (#1302).
+
+    Re-reading every kept bundle each day (twice per platform archive plus a
+    full gunzip, in plan and again in apply) took 12-13 minutes at the service
+    CPU/memory caps. A file digest is reused only for the identical device,
+    inode, mode, link count, size, mtime and ctime: any write through the
+    filesystem moves ctime, which no caller can set. An image closure is reused
+    only for the archive digest that the approved manifest just proved, so a
+    hit is the same pure function on the same bytes. Deletion candidates never
+    use this memo; their trees are still hashed in plan, apply and delete.
+    An unreadable, unprotected or malformed memo is ignored, never trusted.
+    """
+
+    def __init__(self, root, *, now=None):
+        self.path = Path(root) / VERIFIED
+        self.started = time.time_ns() if now is None else now
+        self.files, self.images, self.used_files, self.used_images = {}, {}, {}, {}
+        if not self.path.exists() and not self.path.is_symlink():
+            return
+        try:
+            value = release._protected_json(self.path, maximum=1024**2)
+            files, images = value.get('files'), value.get('images')
+            release.require(set(value) == {'version', 'files', 'images'} and type(value['version']) is int
+                and value['version'] == 1 and type(files) is dict and type(images) is dict
+                and len(files) <= MAX_ENTRIES and len(images) <= 512
+                and all(FILE_KEY.match(key) and type(digest) is str and release.DIGEST.fullmatch(digest)
+                    for key, digest in files.items())
+                and all(release.DIGEST.fullmatch(key) and type(ids) is list and 0 < len(ids) <= 64
+                    and all(type(item) is str and IMAGE.fullmatch(item) for item in ids)
+                    for key, ids in images.items()), 'retention_verified_memo_invalid')
+            self.files, self.images = files, images
+        except Exception:
+            # Verify everything again. An unprotected memo (writable by others,
+            # a link or a directory) is kept as evidence and never replaced
+            # automatically, so say so with a fixed code on stderr; stdout
+            # carries the receipt.
+            print('retention_verified_memo_ignored', file=sys.stderr, flush=True)
+
+    def checksum(self, path):
+        info = path.lstat()
+        key = ':'.join(str(part) for part in (*identity(info), info.st_ctime_ns))
+        digest = self.used_files.get(key) or self.files.get(key)
+        if digest is None:
+            digest = release.checksum(path)
+            after = path.lstat()
+            if (identity(after) + (after.st_ctime_ns,) != identity(info) + (info.st_ctime_ns,)
+                    or max(info.st_mtime_ns, info.st_ctime_ns) >= self.started - SETTLE_NS):
+                return digest  # Changing or too recent to remember.
+        self.used_files[key] = digest
+        return digest
+
+    def platform_manifest(self, directory, commit):
+        """release.manifest with remembered digests for unchanged files."""
+        value = release.manifest_metadata(directory, commit)
+        for name, expected in value['files'].items():
+            release.regular(directory / name, maximum=2 * 1024**3 if name == 'image.tar.gz' else 1024**2)
+            release.require(self.checksum(directory / name) == expected, 'release_checksum_mismatch')
+        return value
+
+    def image_closure(self, archive, expected, archive_sha256):
+        """Caller has just proved archive bytes == archive_sha256 against its approval."""
+        key = release.canonical_hash({'archive_sha256': archive_sha256, 'expected': expected})
+        ids = self.used_images.get(key) or self.images.get(key)
+        if ids is None:
+            ids = sorted(release.validate_image_archive(archive, expected))
+        self.used_images[key] = ids
+        return ids
+
+    def save(self):
+        """Keep only what this run used, so removed bundles drop out."""
+        try:
+            import frontend_release
+            frontend_release.atomic_file(self.path, (json.dumps({'version': 1, 'files': self.used_files,
+                'images': self.used_images}, sort_keys=True) + '\n').encode())
+        except Exception:
+            pass  # A memo is an optimisation; cleanup already succeeded.
+
+
 def read_json(root, relative, observed, *, optional=False):
     path = root / relative
     safe_ancestors(root, path)
@@ -220,9 +306,10 @@ def closure(root, containers):
     return kept, observed
 
 
-def keep_policy(root, containers):
+def keep_policy(root, containers, verified=None):
     """Pins plus three newest distinct installed versions; incoming is not a version."""
     kept, observed = closure(root, containers)
+    manifest = release.manifest if verified is None else verified.platform_manifest
     installed, newest = {}, {}
     for relative in ('releases', 'migration/releases', 'frontend/releases'):
         parent = root / relative
@@ -248,7 +335,7 @@ def keep_policy(root, containers):
                 release.require(metadata.get('commit') == directory.name, 'retention_directory_identity_invalid')
                 approval(root, kind, directory.name, manifest_path)
                 if kind == 'platform':
-                    metadata = release.manifest(artifact, directory.name)
+                    metadata = manifest(artifact, directory.name)
                 expected = set(metadata['files']) | {manifest_name} if kind == 'platform' else {
                     'migration': {'artifact', 'sources', 'overlay.yaml'},
                     'frontend': {'index.html', manifest_name}}[kind]
@@ -640,11 +727,12 @@ def publication_payloads(root, kept, api, observed, image_cache):
     return candidates,retained,contexts
 
 
-def plan_locked(root=release.ROOT, *, api, command=release.command):
+def plan_locked(root=release.ROOT, *, api, command=release.command, verified=None):
     """No mutation. Caller keeps release.lock until apply completes."""
     root = Path(root)
+    verified = Verified(root) if verified is None else verified
     containers, images = docker_snapshot(command)
-    kept, observed, extras = keep_policy(root, containers)
+    kept, observed, extras = keep_policy(root, containers, verified)
     candidates, retained, image_cache = [], [], {}
     locations = (('releases', 'platform', True), ('incoming', 'platform', False),
         ('migration/releases', 'migration', True), ('incoming-migrations', 'migration', False),
@@ -699,11 +787,12 @@ def plan_locked(root=release.ROOT, *, api, command=release.command):
         directory = root / 'releases' / commit
         if directory.exists():
             safe_ancestors(root, directory); safe_directory(directory)
-            value = release.manifest(directory, commit)
+            value = verified.platform_manifest(directory, commit)
             release.approved_manifest(root, directory, commit)
             key = ('platform', commit, release.checksum(directory / 'release-manifest.json'))
             if key not in image_cache:
-                image_cache[key] = release.validate_image_archive(directory / 'image.tar.gz', value)
+                image_cache[key] = verified.image_closure(directory / 'image.tar.gz', value,
+                    value['files']['image.tar.gz'])
             protected_images.update(image_cache[key])
             protected_images.add(value['image_id'])
         directory = root / 'migration/releases' / commit / 'artifact'
@@ -712,8 +801,9 @@ def plan_locked(root=release.ROOT, *, api, command=release.command):
             value = helper.manifest(directory, commit); helper.approved(root, directory, commit)
             key = ('migration', commit, release.checksum(directory / 'migration-manifest.json'))
             if key not in image_cache:
-                image_cache[key] = release.validate_image_archive(directory / 'dispatch-image.tar.gz',
-                    {'commit': commit, **value['dispatch']})
+                # helper.manifest has just hashed every file against the approved manifest.
+                image_cache[key] = verified.image_closure(directory / 'dispatch-image.tar.gz',
+                    {'commit': commit, **value['dispatch']}, value['files']['dispatch-image.tar.gz'])
             protected_images.update(image_cache[key])
             protected_images.add(value['dispatch']['image_id'])
     image_candidates = eligible_image_tags(images, candidates, protected_images)
@@ -987,7 +1077,7 @@ def delete_tree(root, snapshot):
             os.close(descriptor)
 
 
-def apply_locked(root, plan, *, command=release.command, prune_cache=True):
+def apply_locked(root, plan, *, command=release.command, prune_cache=True, verified=None):
     with ExitStack() as locks:
         publication_observed = {}
         for context in plan.get('publication_contexts',[]):
@@ -996,12 +1086,12 @@ def apply_locked(root, plan, *, command=release.command, prune_cache=True):
             publication_context(root,commit,nonce,publication_observed)
             publication_observed['publication/'+nonce+'.lock'] = {'identity':lock_identity}
         return _apply_locked(root,plan,command=command,prune_cache=prune_cache,
-            publication_observed=publication_observed)
+            publication_observed=publication_observed,verified=verified)
 
 
-def _apply_locked(root, plan, *, command, prune_cache, publication_observed):
+def _apply_locked(root, plan, *, command, prune_cache, publication_observed, verified=None):
     containers, _ = docker_snapshot(command)
-    kept, observed, _ = keep_policy(root, containers)
+    kept, observed, _ = keep_policy(root, containers, verified)
     observed.update(publication_observed)
     release.require(sorted(kept) == plan['kept_commits'] and observed == plan['pointers'], 'retention_plan_stale')
     # Validate ALL trees before the first delete; an altered later artifact may
@@ -1057,9 +1147,10 @@ def s3_client():
 
 def maintain_locked(root=release.ROOT, *, apply=False, api=None, command=release.command):
     root = Path(root)
-    result = plan_locked(root, api=api or s3_client(), command=command)
+    verified = Verified(root)
+    result = plan_locked(root, api=api or s3_client(), command=command, verified=verified)
     if not apply:
-        return result
+        return result  # A dry run reads the memo but never writes it.
     import frontend_release
     folder = root / 'retention-receipts'
     safe_directory(root)
@@ -1069,10 +1160,11 @@ def maintain_locked(root=release.ROOT, *, apply=False, api=None, command=release
     payload = {'version': 1, 'state': 'retention_started', 'plan': compact_plan(result)}
     frontend_release.immutable_file(receipt, (json.dumps(payload, sort_keys=True) + '\n').encode())
     try:
-        outcome = apply_locked(root, result, command=command)
+        outcome = apply_locked(root, result, command=command, verified=verified)
     except Exception:
         # The pre-delete receipt remains. Never claim all planned bytes were freed.
         raise
+    verified.save()
     payload = {'version': 1, **outcome}
     frontend_release.atomic_file(receipt, (json.dumps(payload, sort_keys=True) + '\n').encode())
     return {**outcome, 'receipt': receipt.relative_to(root).as_posix()}

@@ -7,10 +7,8 @@ Install this with the existing reviewed helpers, never execute it from a bundle.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
 import sys
-import tempfile
 
 import deploy_approved
 import deploy_frontend
@@ -19,6 +17,10 @@ import fetch_release_s3
 import frontend_release
 import release
 import release_candidate
+
+# The only lock refusal this helper reports; nothing on the host changed yet.
+# The older code environment_release_lock_busy could also follow a change.
+LOCK_BUSY_BEFORE_CHANGE = 'environment_release_lock_busy_before_change'
 
 
 def read_object(api, key, maximum=16384):
@@ -118,17 +120,27 @@ def run(target, commit, *, root=release.ROOT, api=None):
     else:
         # A stage host has no authority to install production approvals.
         release.require(sealed['origin'] == 'https://staging.inkseq.com', 'staging_target_invalid')
+    # Older installed deployers can only take the lock themselves; refuse them
+    # before any change instead of failing half-way through the run.
+    release.require(all(callable(getattr(module, 'deploy_locked', None))
+        for module in (deploy_approved, deploy_frontend)), 'release_root_helpers_need_reviewed_update')
     import fcntl
     with (root/'release.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # One acquisition for the whole run (#1302). Releasing it between steps
+        # let the daily retention take it after the containers had switched, so
+        # the final step failed with the intent left in_progress. Now a busy
+        # lock is only ever reported here, before anything on the host changed,
+        # and scheduled retention keeps waiting for the lock as it already does.
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise release.ReleaseError(LOCK_BUSY_BEFORE_CHANGE) from None
         approvals(root, value, api)
         frontend_preflight(root, value, api)
         retention_intent(root, value)
-    if value['kind'] == 'platform':
-        deploy_approved.deploy(commit, root=root)
-    deploy_frontend.deploy(commit, root=root, api=api)
-    with (root/'release.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if value['kind'] == 'platform':
+            deploy_approved.deploy_locked(commit, root=root)
+        deploy_frontend.deploy_locked(commit, root=root, api=api)
         retention_intent(root, value, completed=True)
         release.post_release_retention(root)
     return {'state': 'staging_release_healthy' if target == 'staging' else 'accepted_artifacts_promoted',
@@ -147,14 +159,16 @@ def main(argv=None):
             'another_environment_release_requires_reconciliation', 'retention_promotion_intent_unknown',
             'current_application_requires_reconciliation', 'migration_root_helpers_need_reviewed_update',
             'environment_release_wrong_host', 'staging_target_invalid', 'invalid_commit',
-            'independent_promotion_approval_required'}
+            'independent_promotion_approval_required', LOCK_BUSY_BEFORE_CHANGE,
+            'release_root_helpers_need_reviewed_update'}
         # Every ReleaseError is a static code (require(condition, 'code')), so a
         # plain identifier is safe to name; free text still collapses. A disk
         # headroom refusal used to print only environment_release_failed.
         named = isinstance(error, release.ReleaseError) and (
             str(error) in safe or re.fullmatch(r'[a-z][a-z0-9_]{0,79}', str(error)))
-        code = str(error) if named else (
-            'environment_release_lock_busy' if isinstance(error, BlockingIOError) else 'environment_release_failed')
+        # A BlockingIOError elsewhere is not the release lock; never report it
+        # as a refusal before change.
+        code = str(error) if named else 'environment_release_failed'
         print(code+'; preserve and inspect the original candidate/command', file=sys.stderr)
         return 1
 
