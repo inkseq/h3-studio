@@ -3,6 +3,13 @@
 The existing controller safety callback records facts in scaler_receipts. A
 Vast charge snapshot has no final-invoice flag and cannot settle a reservation,
 allocate a rental bill to H3 jobs, or authorize a provider mutation.
+
+Receipts record changes, not passes (#1098). Per pending instance, each run of
+identical results keeps at most two rows: the receipt that first saw the result
+and a closing receipt that the next equal pass moves forward (observed_at and
+statement provenance). The latest receipt is therefore exactly what an
+append-every-pass writer would have left, while an unchanged statement no
+longer adds a row every check interval.
 """
 
 from decimal import Decimal, InvalidOperation
@@ -13,7 +20,7 @@ import re
 import time
 import uuid
 
-from sqlalchemy import insert, select, literal, or_, and_
+from sqlalchemy import func, insert, select, literal, or_, and_, update
 
 from .providers.registry import VASTAI
 from .repository import (
@@ -26,6 +33,9 @@ from .repository import (
 
 INTERVAL = 900
 OPERATION = "provider_charges_inspected"
+# Account-wide statement read (window end is the pass time), not this subject's
+# result. A change here alone moves the closing receipt; it never adds a row.
+PROVENANCE = frozenset({"statement_sha256", "window_start", "window_end"})
 CHARGES_URL = "https://console.vast.ai/api/v0/charges/"
 
 
@@ -183,19 +193,79 @@ def _pending(connection, tenant, *, owner=None):
     return [{**r, "payload": r["payload"] or {}} for r in rows]
 
 
-def _last(connection, ident):
-    return (
-        connection.execute(
-            select(scaler_receipts)
+def _recent(connection, idents, depth=1):
+    """Newest `depth` receipts per subject, newest first, in bounded queries.
+
+    One ranked read per 500 subjects on the (intent_id, operation) lookup index
+    replaces a sorted per-subject query; change-only writes keep each subject's
+    rows few, so the rank scan stays small (#1300).
+    """
+    found = {}
+    idents = list(dict.fromkeys(idents))
+    for offset in range(0, len(idents), 500):
+        rank = (
+            func.row_number()
+            .over(
+                partition_by=scaler_receipts.c.intent_id,
+                order_by=(
+                    scaler_receipts.c.observed_at.desc(),
+                    scaler_receipts.c.id.desc(),
+                ),
+            )
+            .label("receipt_rank")
+        )
+        ranked = (
+            select(scaler_receipts, rank)
             .where(
-                scaler_receipts.c.intent_id == ident,
+                scaler_receipts.c.intent_id.in_(idents[offset : offset + 500]),
                 scaler_receipts.c.operation == OPERATION,
             )
-            .order_by(scaler_receipts.c.observed_at.desc(), scaler_receipts.c.id.desc())
-            .limit(1)
+            .subquery()
         )
-        .mappings()
-        .first()
+        rows = connection.execute(
+            select(*(ranked.c[c.name] for c in scaler_receipts.c))
+            .where(ranked.c.receipt_rank <= depth)
+            .order_by(ranked.c.intent_id, ranked.c.receipt_rank)
+        ).mappings()
+        for row in rows:
+            found.setdefault(row["intent_id"], []).append(row)
+    return found
+
+
+def result_key(facts):
+    """Canonical subject result; JSON text keeps true/1 and 1/1.0 distinct."""
+    if not isinstance(facts, dict):
+        return None
+    return json.dumps(
+        {k: v for k, v in facts.items() if k not in PROVENANCE},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _extend_run(connection, recent, facts, now):
+    """Move an existing closing receipt forward instead of adding a row.
+
+    Only when the two newest receipts already hold this result: the run keeps
+    its first receipt untouched and exactly one closing receipt. The guarded
+    UPDATE matches nothing if a concurrent pass moved it first.
+    """
+    key = result_key(facts)
+    if len(recent) < 2 or key is None:
+        return None
+    if result_key(recent[0]["facts"]) != key or result_key(recent[1]["facts"]) != key:
+        return None
+    return (
+        connection.execute(
+            update(scaler_receipts)
+            .where(
+                scaler_receipts.c.id == recent[0]["id"],
+                scaler_receipts.c.operation == OPERATION,
+                scaler_receipts.c.observed_at == recent[0]["observed_at"],
+            )
+            .values(observed_at=now, facts=facts)
+        ).rowcount
+        == 1
     )
 
 
@@ -210,9 +280,10 @@ def inspect_pending_invoices(repo, tenant, client):
         raise ValueError("provider_charge_clock_invalid")
     with repo.engine.connect() as connection:
         rows = _pending(connection, tenant)
+        latest = _recent(connection, [row["id"] for row in rows])
         due, clock_unconfirmed = [], 0
         for row in rows:
-            last = _last(connection, row["id"])
+            last = latest.get(row["id"], [None])[0]
             if last is not None and now - last["observed_at"] < 0:
                 clock_unconfirmed += 1
                 continue
@@ -251,9 +322,10 @@ def inspect_pending_invoices(repo, tenant, client):
             # Provider errors may contain authorization/labels; publish only
             # this closed code. No zero cost or successful check is inferred.
             code = "provider_charge_read_unavailable"
-    written = 0
+    written = extended = 0
     with repo.transaction() as connection:
         current = {r["id"]: r for r in _pending(connection, tenant)}
+        recent = _recent(connection, [r["id"] for r in due], depth=2)
         for original in due:
             row = current.get(original["id"])
             if (
@@ -263,7 +335,7 @@ def inspect_pending_invoices(repo, tenant, client):
                 or row["provider"] != original["provider"]
             ):
                 continue
-            last = _last(connection, row["id"])
+            last = recent.get(row["id"], [None])[0]
             if last is not None and now - last["observed_at"] < INTERVAL:
                 continue
             item = (
@@ -296,6 +368,10 @@ def inspect_pending_invoices(repo, tenant, client):
                 "window_start": snapshot["window_start"] if item else None,
                 "window_end": snapshot["window_end"] if item else None,
             }
+            moved = _extend_run(connection, recent.get(row["id"], []), facts, now)
+            if moved is not None:
+                extended += moved
+                continue
             ident = str(
                 uuid.uuid5(
                     uuid.NAMESPACE_URL,
@@ -318,7 +394,9 @@ def inspect_pending_invoices(repo, tenant, client):
             written += 1
     return {
         "state": "observed",
-        "checked": written,
+        "checked": written + extended,
+        "receipts_added": written,
+        "receipts_extended": extended,
         "ledger_writes": 0,
         "provider_mutations": 0,
     }
@@ -327,7 +405,8 @@ def inspect_pending_invoices(repo, tenant, client):
 def public_reconciliation(connection, tenant, owner, now):
     """Owner-scoped status only; a reported amount is never a settled cost."""
     rows = _pending(connection, tenant, owner=owner)
-    checks = [_last(connection, row["id"]) for row in rows]
+    latest = _recent(connection, [row["id"] for row in rows])
+    checks = [latest.get(row["id"], [None])[0] for row in rows]
     future = any(r is not None and r["observed_at"] > now for r in checks)
     observed = [r for r in checks if r is not None and 0 <= now - r["observed_at"]]
     by_id = {r["id"]: r for r in rows}
