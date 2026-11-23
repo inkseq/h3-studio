@@ -251,8 +251,10 @@ def _extend_run(connection, recent, facts, now):
     Only when the two newest receipts already hold this result: the run keeps
     its first receipt untouched and exactly one closing receipt. The UPDATE
     re-checks, in the same statement, that the closing receipt is unchanged,
-    the receipt before it is unchanged and nothing newer exists, so a pass that
-    raced another one moves nothing and adds nothing.
+    the receipt before it is unchanged and nothing newer exists. If it matches
+    nothing the caller falls back to the normal insert, whose per-interval id
+    still prevents a second receipt in the same interval; a lost race costs at
+    most one extra receipt, which the next equal pass absorbs.
     """
     key = result_key(facts)
     if len(recent) < 2 or key is None:
@@ -403,9 +405,8 @@ def inspect_pending_invoices(repo, tenant, client):
                 "window_start": snapshot["window_start"] if item else None,
                 "window_end": snapshot["window_end"] if item else None,
             }
-            moved = _extend_run(connection, recent.get(row["id"], []), facts, now)
-            if moved is not None:
-                extended += moved
+            if _extend_run(connection, recent.get(row["id"], []), facts, now):
+                extended += 1
                 continue
             ident = str(
                 uuid.uuid5(

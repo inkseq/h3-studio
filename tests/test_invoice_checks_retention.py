@@ -14,6 +14,7 @@ from sqlalchemy import insert, select, text, update
 
 from studio_platform import invoice_checks_retention as retention
 from studio_platform.invoice_checks import INTERVAL, OPERATION, PROVENANCE
+from studio_platform.operator_capacity import operator_commands, operator_nodes
 from studio_platform.repository import instance_intents, scaler_receipts
 from test_platform_repository import LedgerCase
 
@@ -404,7 +405,6 @@ class RetentionTests(LedgerCase):
             inspect_pending_invoices,
             read_vast_charges,
         )
-        from studio_platform.operator_capacity import operator_commands, operator_nodes
         from studio_platform.repository import budget_reservations, instance_intents
 
         intent = self.intent()

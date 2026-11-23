@@ -21,7 +21,7 @@ rows and commits only if the run sequence is unchanged; receipts the controller
 appends meanwhile are not part of the check. A subject whose lock or statement
 times out is skipped and counted; rerun later (exit code 75).
 
-On PostgreSQL `--apply` refuses unless a plain B-tree index on
+On PostgreSQL `--apply` refuses unless a valid, ready, plain B-tree index on
 (intent_id, operation), such as `ix_scaler_intent_operation` from revision
 20261026_0008, exists: without it every per-subject read scans the table and
 would hit the statement timeout while holding the controller's receipt writes.
@@ -123,10 +123,15 @@ def provenance_only(rows):
 def lookup_index_present(connection):
     if connection.dialect.name != "postgresql":
         return True
+    # Only usable indexes: a failed or unfinished build is valid=false/ready=false.
     definitions = connection.execute(
         text(
-            "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() "
-            "AND tablename = 'platform_scaler_receipts'"
+            "SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i "
+            "JOIN pg_class t ON t.oid = i.indrelid "
+            "JOIN pg_namespace n ON n.oid = t.relnamespace "
+            "WHERE n.nspname = current_schema() "
+            "AND t.relname = 'platform_scaler_receipts' "
+            "AND i.indisvalid AND i.indisready"
         )
     ).scalars()
     return any(INDEX_SHAPE.fullmatch(value) for value in definitions)
