@@ -94,7 +94,13 @@ durable publication. Optional cost_resolver and close hooks remain optional.
         ...
 
     def reconcile(self, tag: str, task_id: str | None = None) -> Outcome:
-        """Resolve the original attempt without submitting another one."""
+        """Resolve the original attempt without submitting another one.
+
+        Without a task id the answer is the found task, `unknown`, or
+        `not_found`: only when a read by the original submission identity
+        answered and holds no such submission. A failed read, an evicted
+        history or a submission that carried no identity is `unknown`.
+        """
         ...
 
     def poll(self, tag: str, task_id: str) -> Outcome: ...

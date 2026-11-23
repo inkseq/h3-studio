@@ -281,6 +281,10 @@ class EveryFrameBackend:
         return render
 
     def reconcile(self, tag, task_id=None):
+        # POST /render carries no reference of ours and no read here finds a
+        # render without its id, so a lost answer can only be `unknown`. The
+        # worker ends such a job (job_submission_reconcile) once this can answer
+        # `not_found` from a vendor read by the original submission identity.
         return Outcome("unknown") if task_id is None else self.poll(tag, task_id)
 
     def poll(self, tag, task_id):
