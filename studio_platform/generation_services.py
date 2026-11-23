@@ -231,7 +231,12 @@ class GenerationRead:
                 key: value
                 for key, value in visible["result"].items()
                 if key
-                not in {"capacity_reclaims", "capacity_progress", "engine_failure"}
+                not in {
+                    "capacity_reclaims",
+                    "capacity_progress",
+                    "engine_failure",
+                    "hosted_submission",
+                }
             }
         visible.update(
             **public_quote(job["execution_plan"]),

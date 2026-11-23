@@ -56,6 +56,8 @@ class Vendor:
     def __init__(self, *, accepts, state="running", reachable=True):
         self.accepts, self.state, self.reachable = accepts, state, reachable
         self.posts, self.lookups, self.renders = [], 0, {}
+        # The account our key reads and submits as; a rotation changes it.
+        self.account = "everyframe:account-one"
 
 
 class FakeHosted:
@@ -75,6 +77,9 @@ class FakeHosted:
 
     def prepare(self, job, tag, store, heartbeat):
         return object()
+
+    def submission_identity(self):
+        return self.vendor.account
 
     def submit(self, prepared, tag):
         self.vendor.posts.append(tag)
@@ -447,14 +452,129 @@ class HostedSubmissionUnknownTests(LedgerCase):
             self.assertEqual(self.credit_kinds(), ["hold"])
             self.assertEqual(self.money(), (100, 20))
             self.assertEqual(answer(True, "five"), ("failed", reconcile.NEVER_ACCEPTED))
-        # Each turn that left it unresolved after an hour said so, and why.
-        self.assertEqual(
-            [record.answer for record in logged.records],
-            ["unknown", "not_found", "unknown", "not_found"],
-        )
+        # The first turn that left it unresolved after an hour said so, once.
+        self.assertEqual([record.answer for record in logged.records], ["unknown"])
         self.assertEqual(self.credit_kinds(), ["hold", "release"])
         self.assertEqual(self.money(), (100, 0))
         self.assertEqual(len(vendor.posts), 1)
+
+    def test_not_found_answers_before_the_bound_never_end_the_job(self):
+        vendor = Vendor(accepts=False)
+        self.lose_the_answer(vendor)
+        answers = []
+        # Answers well apart, but all before NEVER_ACCEPTED_AFTER_S.
+        while self.now - 1000 + reconcile.RETRY_MAX_S < (
+            reconcile.NEVER_ACCEPTED_AFTER_S
+        ):
+            self.wait(reconcile.RETRY_MAX_S)
+            answers.append((self.turn(vendor)["state"], self.row()["error_code"]))
+        self.assertGreaterEqual(len(answers), 2)
+        self.assertEqual(
+            set(answers), {("submission_unknown", reconcile.NOT_FOUND)}, answers
+        )
+        self.assertEqual(self.credit_kinds(), ["hold"])
+        self.assertEqual(self.money(), (100, 20))
+        self.wait(reconcile.RETRY_MAX_S)
+        self.assertEqual(self.turn(vendor)["state"], "failed")
+        self.assertEqual(self.credit_kinds(), ["hold", "release"])
+
+    def nudge(self):
+        """Make the job due now, as an operator retry would, whatever its delay."""
+        with self.repo.transaction() as connection:
+            connection.execute(
+                update(jobs).where(jobs.c.id == self.job).values(not_before=self.now)
+            )
+
+    def test_two_not_found_answers_close_together_are_not_enough(self):
+        vendor = Vendor(accepts=False)
+        self.lose_the_answer(vendor)
+        self.wait(reconcile.NEVER_ACCEPTED_AFTER_S)
+        self.assertEqual(self.turn(vendor)["state"], "submission_unknown")
+        first = self.row()["result"][reconcile.NOTE]["not_found_at"]
+        self.assertEqual(first, self.now)
+        for _ in range(3):
+            self.wait(199)
+            self.nudge()
+            self.assertEqual(self.turn(vendor)["state"], "submission_unknown")
+            self.assertEqual(self.row()["error_code"], reconcile.NOT_FOUND)
+            self.assertEqual(
+                self.row()["result"][reconcile.NOTE]["not_found_at"], first
+            )
+        self.assertEqual(self.credit_kinds(), ["hold"])
+        self.wait(reconcile.NOT_FOUND_GAP_S - 3 * 199)
+        self.nudge()
+        self.assertEqual(self.turn(vendor)["state"], "failed")
+        self.assertEqual(self.credit_kinds(), ["hold", "release"])
+
+    def test_not_found_counts_only_from_the_account_that_submitted(self):
+        vendor = Vendor(accepts=False)
+        self.lose_the_answer(vendor)
+        self.assertEqual(
+            self.row()["result"][reconcile.NOTE]["identity"], "everyframe:account-one"
+        )
+        # The key was rotated to another account: its reads prove nothing.
+        vendor.account = "everyframe:account-two"
+        self.wait(reconcile.NEVER_ACCEPTED_AFTER_S)
+        with self.assertLogs(reconcile.logger, "ERROR"):
+            for name in ("one", "two", "three", "four"):
+                self.wait(reconcile.RETRY_MAX_S)
+                self.assertEqual(
+                    self.turn(vendor, name=name)["state"], "submission_unknown"
+                )
+                self.assertEqual(
+                    self.row()["error_code"], "submission_needs_reconciliation"
+                )
+        self.assertEqual(self.credit_kinds(), ["hold"])
+        # The original account is back: two answers from it end the job.
+        vendor.account = "everyframe:account-one"
+        for state in ("submission_unknown", "failed"):
+            self.wait(reconcile.RETRY_MAX_S)
+            self.assertEqual(self.turn(vendor)["state"], state)
+        self.assertEqual(self.credit_kinds(), ["hold", "release"])
+        self.assertEqual(len(vendor.posts), 1)
+
+    def test_a_lost_submit_without_a_known_account_never_ends_on_not_found(self):
+        vendor = Vendor(accepts=False)
+        with mock.patch.object(
+            FakeHosted, "submission_identity", side_effect=OSError("no config")
+        ):
+            self.lose_the_answer(vendor)
+        self.assertNotIn(reconcile.NOTE, self.row()["result"] or {})
+        self.wait(reconcile.NEVER_ACCEPTED_AFTER_S)
+        for _ in range(3):
+            self.wait(reconcile.RETRY_MAX_S)
+            self.assertEqual(self.turn(vendor)["state"], "submission_unknown")
+        self.assertEqual(self.credit_kinds(), ["hold"])
+
+    def test_the_bound_is_the_longest_hosted_deadline(self):
+        self.assertEqual(
+            reconcile.NEVER_ACCEPTED_AFTER_S,
+            max(model.deadline_s for model in MODELS.values()),
+        )
+        self.assertGreaterEqual(reconcile.NEVER_ACCEPTED_AFTER_S, 1800)
+
+    def test_the_vendor_account_fingerprint_hides_the_key(self):
+        def identity(key):
+            backend = EveryFrameBackend(None, "/unused")
+            backend._config = mock.Mock(api_key=key)
+            return backend.submission_identity()
+
+        one, again, other = (
+            identity("ef_key_one"),
+            identity("ef_key_one"),
+            identity("ef_key_two"),
+        )
+        self.assertEqual(one, again)
+        self.assertNotEqual(one, other)
+        self.assertNotIn("ef_key_one", one)
+        self.assertRegex(one, r"^everyframe:[0-9a-f]{16}$")
+
+    def test_the_new_answers_are_known_error_codes(self):
+        from studio_platform import generation_diagnostics, telemetry
+
+        for code in (reconcile.NOT_FOUND, reconcile.NEVER_ACCEPTED):
+            self.assertIn(code, telemetry.ERROR_CODES)
+            self.assertIn(code, generation_diagnostics._WORKER_CODES)
 
     def test_a_stale_worker_is_fenced_and_the_hold_is_released_once(self):
         vendor = Vendor(accepts=False)

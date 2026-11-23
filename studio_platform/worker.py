@@ -587,6 +587,10 @@ class WorkerRunner:
                     return blocked
                 submitting = self.queue.begin_submission(lease)
                 self._generation_start(job, lease, submitting["updated_at"])
+                from .job_submission_reconcile import submitted_as
+
+                # Which vendor account this POST goes out as, if its answer is lost.
+                sender = submitted_as(self.backend, lease)
                 try:
                     task_id = self.backend.submit(prepared, tag)
                 except SubmissionRejected:
@@ -605,7 +609,9 @@ class WorkerRunner:
                     )
                 except Exception:
                     self._generation_note("submission_response_unknown")
-                    return self._summary(self.queue.mark_submission_unknown(lease))
+                    return self._summary(
+                        self.queue.mark_submission_unknown(lease, result_patch=sender)
+                    )
                 job = self.queue.record_submitted(lease, task_id)
             else:
                 attempt = self.queue.get_attempt(self._scope(job), job["id"])
