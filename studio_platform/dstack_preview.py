@@ -483,6 +483,18 @@ class DstackPreview:
                     profile["max_price_microusd"] = rate
                 break
         require(bool(offers), "dstack_no_compatible_offers")
+        if continuing and rate is not None:
+            # A serverless lane restarts in minutes and bills while held: its idle
+            # hold is its own start time, never longer than asked (#1267).
+            lane_idle = getattr(
+                getattr(self.capacity, "client", None),
+                "lane_idle_seconds",
+                lambda _backend: None,
+            )(request.backend)
+            if lane_idle is not None:
+                lifecycle["idle_shutdown_seconds"] = min(
+                    lifecycle["idle_shutdown_seconds"], lane_idle
+                )
         # Reserve preparation and a complete job from the first paid request,
         # plus shutdown grace; continuing funding has no absolute lifetime.
         initial_seconds = lifecycle["reservation_seconds"] if continuing else ttl

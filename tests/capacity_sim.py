@@ -231,6 +231,9 @@ class Scenario:
     expect_hosted: int | None = None  # jobs that finish on the hosted route
     # Every routed job was routed at most this long after it was submitted.
     expect_hosted_within: float | None = None
+    # The bound backend is a serverless lane at this rate (micro-USD per hour);
+    # None: every backend is a rented machine (#1267).
+    serverless_rate: int | None = None
 
 
 HISTORY = MachineScript(allocate_after=0, running_after=0)
@@ -454,6 +457,19 @@ class SimProvider(operator_fixture.Client):
             for index, host in enumerate(self.world.scenario.hosts)
         ]
         return sorted(rows, key=lambda row: row[2].price)
+
+    # Serverless lanes (RoutedClient) -------------------------------------
+    def lane_price(self, backend):
+        return self.world.scenario.serverless_rate
+
+    def lane_idle_seconds(self, backend):
+        from studio_platform.dialout_capacity import SERVERLESS_IDLE_SECONDS
+
+        return (
+            None
+            if self.world.scenario.serverless_rate is None
+            else SERVERLESS_IDLE_SECONDS
+        )
 
     def plan(self, spec):
         self.world.provider_wait("plan")

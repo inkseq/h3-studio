@@ -581,6 +581,19 @@ SCENARIOS = [
         expect_idle_stop_seconds=600,
     ),
     Scenario(
+        "serverless_idle_stop_at_lane_boot",
+        "Lookahead on a serverless lane: idle stop after the lane's own boot.",
+        # #1267: a serverless run restarts in minutes and bills per second
+        # while held, so it is not held for a rented machine's 600 s boot.
+        hours=2,
+        max_machines=4,
+        lookahead=True,
+        serverless_rate=1_790_000,
+        jobs=[JobBatch(0, 2, actual_runtime_s=30)],
+        expect_starts=1,
+        expect_idle_stop_seconds=300,
+    ),
+    Scenario(
         "upstream_download_slowdown",
         "Every host downloads at 30 MB/s for the first hour: a CDN, not the hosts.",
         # #903: one 180 s average cannot tell a slow host from a slow

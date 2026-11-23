@@ -43,6 +43,11 @@ JOB_ID = re.compile(r"[A-Za-z0-9-]{1,128}")
 RUN_NAME = re.compile(r"sixnine-[0-9a-f]{32}")
 BOOT_ENV = frozenset({"INKSEQ_BOOT_URL", "INKSEQ_INTENT", "INKSEQ_BOOT_TOKEN"})
 MAX_EXECUTION_SECONDS = 7200
+# A serverless lane's idle hold: about its own cold start, so holding idle never
+# costs more than starting again (rent-or-buy). Measured on staging, start to
+# first claim: RunPod Serverless 207-212 s (2026-11-20), Modal 263 s (11-17).
+# A rented machine keeps the start rules' boot time (default 600 s) (#1267).
+SERVERLESS_IDLE_SECONDS = 300
 DIALOUT_BACKENDS = frozenset({RUNPOD_SERVERLESS.id, MODAL_DIALOUT.id})
 
 
@@ -409,6 +414,10 @@ class RoutedClient:
         """
         lane = self.lanes.get(backend)
         return None if lane is None else lane.config["hourly_microusd"]
+
+    def lane_idle_seconds(self, backend):
+        """A serverless lane's idle hold in seconds, else None (#1267)."""
+        return None if backend not in self.lanes else SERVERLESS_IDLE_SECONDS
 
     def plan(self, spec):
         return self._for_spec(spec).plan(spec)

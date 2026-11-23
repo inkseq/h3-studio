@@ -331,6 +331,27 @@ class LookaheadRuntimeTests(LedgerCase):
                     self.service, connection, value, self.profile, self.usage, self.now
                 )
 
+    def test_a_serverless_start_carries_its_lane_idle_hold(self):
+        from types import SimpleNamespace
+
+        from studio_platform.capacity_lookahead_runtime import expected_idle
+
+        client = SimpleNamespace(
+            lane_idle_seconds=lambda backend: (
+                300 if backend == "modal-dialout" else None
+            )
+        )
+        service = SimpleNamespace(capacity=SimpleNamespace(client=client))
+        lane = {"request": {"backend": "modal-dialout"}}
+        self.assertEqual(expected_idle(service, lane, 600), 300)
+        self.assertEqual(expected_idle(service, lane, 200), 200)
+        self.assertEqual(
+            expected_idle(service, {"request": {"backend": "lium"}}, 600), 600
+        )
+        # A client without serverless lanes keeps the start rules' boot time.
+        bare = SimpleNamespace(capacity=SimpleNamespace(client=object()))
+        self.assertEqual(expected_idle(bare, lane, 600), 600)
+
     def test_rollout_is_explicit_and_manual_path_unchanged(self):
         for version in (None, False, True, 0, "1"):
             self.service.policy["demand_start"]["lookahead_version"] = version
