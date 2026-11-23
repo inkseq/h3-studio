@@ -483,17 +483,16 @@ class DstackPreview:
                     profile["max_price_microusd"] = rate
                 break
         require(bool(offers), "dstack_no_compatible_offers")
-        if continuing and rate is not None:
-            # A serverless lane restarts in minutes and bills while held: its idle
-            # hold is its own start time, never longer than asked (#1267).
-            lane_idle = getattr(
-                getattr(self.capacity, "client", None),
-                "lane_idle_seconds",
-                lambda _backend: None,
-            )(request.backend)
-            if lane_idle is not None:
+        if continuing and demand_job_id is not None:
+            # An automatic start on a serverless lane: it restarts in minutes and
+            # bills while held, so its idle hold is its own start time, never
+            # longer than asked. A person's own start keeps what they asked (#1267).
+            from .dialout_capacity import lane_idle
+
+            held = lane_idle(getattr(self.capacity, "client", None), request.backend)
+            if held is not None:
                 lifecycle["idle_shutdown_seconds"] = min(
-                    lifecycle["idle_shutdown_seconds"], lane_idle
+                    lifecycle["idle_shutdown_seconds"], held
                 )
         # Reserve preparation and a complete job from the first paid request,
         # plus shutdown grace; continuing funding has no absolute lifetime.

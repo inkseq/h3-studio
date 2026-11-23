@@ -4,6 +4,7 @@ import copy
 import math
 import json
 import unittest
+from unittest.mock import patch
 
 import httpx
 from sqlalchemy import select
@@ -213,8 +214,8 @@ class FallbackBackendTests(LedgerCase):
         self.assertEqual(intent["provider"], "modal-dialout")
 
     def test_a_serverless_lane_holds_idle_for_its_own_start_time(self):
-        # #1267: a serverless run restarts in minutes and bills while held, so
-        # it is not kept idle for a rented machine's 600 s.
+        # #1267: an automatic start on a serverless lane restarts in minutes and
+        # bills while held, so it is not kept idle for a rented machine's 600 s.
         rate = 4_800_000
         self.stock["modal-dialout"] = [
             dict(offer("modal-dialout", "sandbox"), price=rate / 1_000_000)
@@ -237,16 +238,35 @@ class FallbackBackendTests(LedgerCase):
         # A continuing start needs an accepted execution policy; only its
         # expected runtime matters here.
         service._expected_runtime = lambda _profile: 1800
-        preview = service.preview(self.owner, body)
-        self.assertEqual(preview["lifecycle"]["idle_shutdown_seconds"], 300)
+
+        def automatic(value):
+            with (
+                patch(
+                    "studio_platform.dstack_demand.validate_start",
+                    return_value={"job_id": "job-1"},
+                ),
+                patch.object(
+                    service,
+                    "_lium_host_selection",
+                    lambda candidate, offers, _job: (candidate, offers, None),
+                ),
+            ):
+                return service._preview_for_owner(
+                    service.authorize(self.owner), value, demand_job_id="job-1"
+                )
+
+        self.assertEqual(automatic(body)["lifecycle"]["idle_shutdown_seconds"], 300)
         # Never longer than asked.
-        preview = service.preview(self.owner, {**body, "idle_shutdown_seconds": 120})
-        self.assertEqual(preview["lifecycle"]["idle_shutdown_seconds"], 120)
-        # A rented machine keeps what was asked.
+        shorter = automatic({**body, "idle_shutdown_seconds": 120})
+        self.assertEqual(shorter["lifecycle"]["idle_shutdown_seconds"], 120)
+        # A person's own start on the same lane keeps what they asked.
+        manual = service.preview(self.owner, body)
+        self.assertEqual(manual["lifecycle"]["idle_shutdown_seconds"], 600)
+        # A rented machine keeps what was asked, also for an automatic start.
         self.stock["modal-dialout"] = []
-        preview = service.preview(self.owner, body)
-        self.assertEqual({row["backend"] for row in preview["offers"]}, {"lium"})
-        self.assertEqual(preview["lifecycle"]["idle_shutdown_seconds"], 600)
+        pod = automatic(body)
+        self.assertEqual({row["backend"] for row in pod["offers"]}, {"lium"})
+        self.assertEqual(pod["lifecycle"]["idle_shutdown_seconds"], 600)
 
     def test_a_rate_that_rounds_up_as_a_float_still_gets_its_offer(self):
         rate = 2_007_000  # 2.007 * 1e6 rounds up to 2_007_001

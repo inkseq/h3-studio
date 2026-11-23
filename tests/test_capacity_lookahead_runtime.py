@@ -352,6 +352,41 @@ class LookaheadRuntimeTests(LedgerCase):
         bare = SimpleNamespace(capacity=SimpleNamespace(client=object()))
         self.assertEqual(expected_idle(bare, lane, 600), 600)
 
+    def test_admission_refuses_a_hold_that_is_not_the_bound_lanes(self):
+        self.service.capacity.client.lane_idle_seconds = lambda backend: (
+            300 if backend == "modal-dialout" else None
+        )
+
+        def run(backend, idle):
+            value = {
+                "demand_start": {
+                    "job_id": self.job["id"],
+                    "start_rules_revision": None,
+                },
+                "lifecycle": {"idle_shutdown_seconds": idle},
+                "request": {"backend": backend},
+            }
+            with (
+                self.repo.transaction() as connection,
+                patch("studio_platform.dstack_demand._nodes", return_value=[]),
+                patch(
+                    "studio_platform.dstack_demand.eligible_jobs",
+                    return_value=self.work(1),
+                ),
+            ):
+                enforce(
+                    self.service, connection, value, self.profile, self.usage, self.now
+                )
+
+        run("modal-dialout", 300)
+        run("lium", 600)
+        for backend, idle in (("modal-dialout", 600), ("lium", 300)):
+            with (
+                self.subTest(backend=backend, idle=idle),
+                self.assertRaisesRegex(OperatorError, "dstack_demand_changed"),
+            ):
+                run(backend, idle)
+
     def test_rollout_is_explicit_and_manual_path_unchanged(self):
         for version in (None, False, True, 0, "1"):
             self.service.policy["demand_start"]["lookahead_version"] = version

@@ -48,6 +48,14 @@ MAX_EXECUTION_SECONDS = 7200
 # first claim: RunPod Serverless 207-212 s (2026-11-20), Modal 263 s (11-17).
 # A rented machine keeps the start rules' boot time (default 600 s) (#1267).
 SERVERLESS_IDLE_SECONDS = 300
+
+
+def lane_idle(client, backend):
+    """The bound backend's serverless idle hold, else None; one rule for the
+    preview that sets it and the admission check that compares it (#1267)."""
+    return getattr(client, "lane_idle_seconds", lambda _backend: None)(backend)
+
+
 DIALOUT_BACKENDS = frozenset({RUNPOD_SERVERLESS.id, MODAL_DIALOUT.id})
 
 

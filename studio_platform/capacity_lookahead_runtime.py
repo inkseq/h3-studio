@@ -42,12 +42,13 @@ def idle_seconds(service, connection, profile):
 def expected_idle(service, value, boot_seconds):
     """The idle hold a lookahead start must carry: the start rules' boot time,
     or a bound serverless lane's own shorter hold (#1267)."""
-    lane_idle = getattr(
+    from .dialout_capacity import lane_idle
+
+    held = lane_idle(
         getattr(getattr(service, "capacity", None), "client", None),
-        "lane_idle_seconds",
-        lambda _backend: None,
-    )(value.get("request", {}).get("backend"))
-    return boot_seconds if lane_idle is None else min(boot_seconds, lane_idle)
+        value.get("request", {}).get("backend"),
+    )
+    return boot_seconds if held is None else min(boot_seconds, held)
 
 
 def same_work(left, right):
