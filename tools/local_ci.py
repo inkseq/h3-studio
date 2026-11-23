@@ -9,8 +9,13 @@ Not run here: the container image build, the macOS Keychain helper, the
 advisory dependency audit (pass `--audit`) and everything after the `test`
 gate (publication, deployment, journeys). The receipt lists them as skipped.
 
+After a push, `--report SHA` posts the `local-ci` commit status for a clean,
+complete, passing receipt (the pre-push hook does this in the background).
+GitHub's pull request CI then skips the test gates for that head.
+
 Usage, from the checkout root (normally through `tools/local_ci.sh`):
     python tools/local_ci.py [--base REF] [--full] [--jobs N] [--audit]
+    python tools/local_ci.py --report SHA [--wait SECONDS]
 """
 
 import argparse
@@ -240,6 +245,48 @@ def run_gate(name, steps, logs):
     return {"gate": name, "ok": ok, "seconds": seconds, "log": str(log.relative_to(ROOT))}
 
 
+def report(sha, wait, *, run=subprocess.run, sleep=time.sleep, clock=time.time):
+    """Post the `local-ci` commit status for a clean, complete, passing receipt.
+
+    GitHub's `changes` job then skips the test gates for that pull request head
+    (tools/ci_changes.py). The commit must already be on GitHub, so this retries
+    for up to `wait` seconds right after a push. Needs `gh` signed in with write
+    access; posts nothing for a dirty, partial or failing run.
+    """
+    sha = git("rev-parse", sha)
+    path = ROOT / "local-ci" / f"{sha[:12]}.json"
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print(f"local-ci report: no receipt for {sha[:12]}")
+        return 1
+    if receipt.get("head") != sha or receipt.get("dirty") or receipt.get("only") or not receipt.get("passed"):
+        print(f"local-ci report: {sha[:12]} was not a clean, complete, passing run")
+        return 1
+    # Gates were chosen from the diff against the base; a base off main
+    # (e.g. --base HEAD) could have selected too little.
+    full = (receipt.get("selection") or {}).get("category") == "full"
+    on_main = run(["git", "merge-base", "--is-ancestor", str(receipt.get("base")), "origin/main"],
+                  cwd=ROOT, capture_output=True).returncode == 0
+    if not (full or on_main):
+        print(f"local-ci report: {sha[:12]} gates were chosen against a base that is not on main")
+        return 1
+    gates = len(receipt.get("results") or [])
+    description = f"{gates} gates passed locally in {receipt.get('minutes')} min"
+    command = ["gh", "api", "-X", "POST", f"repos/{ci_changes.REPOSITORY}/statuses/{sha}",
+               "-f", "state=success", "-f", f"context={ci_changes.LOCAL_CI_CONTEXT}",
+               "-f", f"description={description}"]
+    deadline = clock() + wait
+    while True:
+        if run(command, capture_output=True).returncode == 0:
+            print(f"local-ci report: {sha[:12]} {description}")
+            return 0
+        if clock() >= deadline:
+            print(f"local-ci report: could not post the status for {sha[:12]}")
+            return 1
+        sleep(10)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--base", help="base ref; default merge-base with origin/main")
@@ -247,7 +294,12 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=3, help="gates at once (default 3)")
     parser.add_argument("--audit", action="store_true", help="also run the advisory dependency audit")
     parser.add_argument("--only", help="comma-separated gate names to run (e.g. python-2,frontend)")
+    parser.add_argument("--report", metavar="SHA",
+                        help="post the local-ci GitHub status for this pushed commit's receipt; runs nothing")
+    parser.add_argument("--wait", type=int, default=0, help="with --report: seconds to retry until the push lands")
     args = parser.parse_args(argv)
+    if args.report:
+        return report(args.report, args.wait)
 
     head = git("rev-parse", "HEAD")
     base = args.base or git("merge-base", "origin/main", "HEAD")
@@ -276,7 +328,7 @@ def main(argv=None):
         results = list(pool.map(lambda item: run_gate(*item, logs), gates.items()))
     passed = all(r["ok"] for r in results)
     receipt = {
-        "head": head, "dirty": dirty, "base": base,
+        "head": head, "dirty": dirty, "base": base, "only": args.only,
         "selection": selection, "results": results, "passed": passed,
         "not_run_locally": list(NOT_LOCAL),
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),

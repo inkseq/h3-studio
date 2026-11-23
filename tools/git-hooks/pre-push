@@ -6,12 +6,24 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 base=$(git merge-base origin/main HEAD)
-ruff="uv run --quiet --no-project --with ruff==0.17.0"
+uv="uv run --quiet --no-project"
+ruff="$uv --with ruff==0.17.0"
 echo "pre-push: format, maintainability ratchet, change classifier"
 $ruff ruff format --check . >/dev/null || { echo "pre-push: run ruff format"; exit 1; }
 $ruff python tools/check_maintainability.py --base-ref "$base" >/dev/null \
   || { echo "pre-push: maintainability ratchet failed"; exit 1; }
 PYTHONPATH=tests $ruff python -m unittest -q test_ci_changes test_ci_test_shards 2>/dev/null \
   || { echo "pre-push: change classifier tests failed"; exit 1; }
-receipt=local-ci/$(git rev-parse --short=12 HEAD).json
-[ -f "$receipt" ] || echo "pre-push: note - no full local CI receipt for this commit (tools/local_ci.sh)"
+
+# For each pushed commit with a passing local CI receipt, post the `local-ci`
+# GitHub status once the push lands, so pull request CI skips the test gates.
+while read -r _ sha _ _; do
+  case $sha in *[!0]*) ;; *) continue ;; esac  # branch deletion
+  if [ -f "local-ci/${sha:0:12}.json" ]; then
+    nohup $uv python tools/local_ci.py --report "$sha" --wait 120 \
+      </dev/null >>local-ci/report.log 2>&1 &
+    echo "pre-push: local CI receipt found; posting its status after the push"
+  else
+    echo "pre-push: no local CI receipt for ${sha:0:12}; GitHub will run the tests (tools/local_ci.sh)"
+  fi
+done

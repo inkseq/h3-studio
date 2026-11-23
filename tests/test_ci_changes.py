@@ -94,22 +94,141 @@ class TestedInPullRequestTests(unittest.TestCase):
         self.assertTrue(result["postgres"])
         self.assertNotIn("tested_in_pr", result)
 
-    def test_a_pull_request_itself_always_runs_its_tests(self):
+    def plan_pull_request(self, tested, user_type="User"):
+        event = {
+            "pull_request": {
+                "base": {"sha": BASE},
+                "head": {"sha": "e" * 40},
+                "user": {"type": user_type},
+            }
+        }
         with (
             patch.object(
                 ci, "git_changes", return_value=[("M", "studio_platform/worker.py")]
             ),
-            patch.object(ci, "tested_in_pull_request", return_value=True) as tested,
+            patch.object(ci, "tested_in_pull_request") as reused,
+            patch.object(ci, "tested_locally", return_value=tested) as local,
         ):
-            result = ci.plan(
-                "pull_request",
-                {"pull_request": {"base": {"sha": BASE}}},
-                SHA,
-                "refs/pull/1/merge",
-                Path("."),
-            )
+            result = ci.plan("pull_request", event, SHA, "refs/pull/1/merge", Path("."))
+        reused.assert_not_called()
+        return result, local
+
+    def test_a_pull_request_runs_its_tests_unless_local_ci_passed_its_head(self):
+        result, local = self.plan_pull_request(False)
         self.assertTrue(result["python"])
-        tested.assert_not_called()
+        self.assertTrue(result["containers"])
+        self.assertNotIn("tested_locally", result)
+        local.assert_called_once_with("e" * 40, wait=ci.LOCAL_CI_WAIT_SECONDS)
+        result, _ = self.plan_pull_request(True)
+        self.assertFalse(any(result[gate] for gate in ci.GATES))
+        self.assertTrue(result["tested_locally"])
+        self.assertEqual(result["action"], "check")
+
+    def test_bot_pull_requests_do_not_wait_for_local_ci(self):
+        _, local = self.plan_pull_request(False, user_type="Bot")
+        local.assert_called_once_with("e" * 40, wait=0)
+
+    def test_schedule_runs_everything_and_publishes_nothing(self):
+        result = ci.plan("schedule", {}, SHA, MAIN, Path("."))
+        self.assertEqual(result["reason"], "weekly-full-check")
+        self.assertTrue(result["python"] and result["postgres"])
+        self.assertEqual(result["action"], "check")
+
+
+class LocalCiStatusTests(unittest.TestCase):
+    HEAD = "e" * 40
+    TREE = "c" * 40
+
+    def status(self, sha=None, **row):
+        return {
+            "sha": sha or self.HEAD,
+            "statuses": [{"context": "local-ci", "state": "success", **row}],
+        }
+
+    def test_only_a_successful_local_ci_status_on_this_commit_counts(self):
+        def check(value):
+            return ci.passed_locally(self.HEAD, read_json=lambda _: value)
+
+        self.assertTrue(check(self.status()))
+        self.assertFalse(check(self.status(state="pending")))
+        self.assertFalse(check(self.status(context="ci/other")))
+        self.assertFalse(check(self.status(sha="f" * 40)))
+        self.assertFalse(check({"sha": self.HEAD, "statuses": []}))
+
+    def test_waits_for_the_status_posted_after_the_push_then_gives_up(self):
+        answers = [{"sha": self.HEAD, "statuses": []}, self.status()]
+        sleeps = []
+        self.assertTrue(
+            ci.tested_locally(
+                self.HEAD,
+                wait=60,
+                read_json=lambda _: answers.pop(0),
+                sleep=sleeps.append,
+            )
+        )
+        self.assertEqual(sleeps, [ci.LOCAL_CI_POLL_SECONDS])
+        sleeps.clear()
+        empty = {"sha": self.HEAD, "statuses": []}
+        self.assertFalse(
+            ci.tested_locally(
+                self.HEAD, wait=30, read_json=lambda _: empty, sleep=sleeps.append
+            )
+        )
+        self.assertEqual(sum(sleeps), 30)
+
+    def test_any_doubt_or_bad_head_runs_the_tests(self):
+        def broken(_):
+            raise ValueError("staging_baseline_unavailable")
+
+        self.assertFalse(ci.tested_locally(self.HEAD, read_json=broken))
+        self.assertFalse(ci.tested_locally(None, read_json=lambda _: self.status()))
+        self.assertFalse(ci.tested_locally("main", read_json=lambda _: self.status()))
+
+    def answers(self, *, tree=None, repo=None, status=None):
+        def read(path):
+            if "/actions/runs" in path:
+                return {"workflow_runs": []}
+            if path.endswith("/pulls"):
+                return [
+                    {
+                        "head": {
+                            "sha": self.HEAD,
+                            "repo": {"full_name": repo or ci.REPOSITORY},
+                        }
+                    }
+                ]
+            if "/git/commits/" in path:
+                return {"tree": {"sha": tree or self.TREE}}
+            return status or self.status()
+
+        return read
+
+    def merged(self, read):
+        with patch.object(
+            ci.subprocess, "check_output", return_value=(self.TREE + "\n").encode()
+        ):
+            return ci.tested_in_pull_request(Path("."), SHA, read_json=read)
+
+    def test_main_reuses_local_ci_only_for_the_same_tree_in_this_repository(self):
+        self.assertTrue(self.merged(self.answers()))
+        self.assertFalse(self.merged(self.answers(tree="d" * 40)))
+        self.assertFalse(self.merged(self.answers(repo="fork/h3-studio")))
+        self.assertFalse(self.merged(self.answers(status=self.status(state="failure"))))
+
+    def test_api_paths_stay_inside_this_repository(self):
+        with patch.dict(
+            ci.os.environ,
+            {
+                "GITHUB_REPOSITORY": ci.REPOSITORY,
+                "GITHUB_TOKEN": "synthetic-runner-token",
+            },
+        ):
+            for path in (
+                "/repos/other/repo/commits/x/status",
+                "/repos/inkseq/h3-studio/issues",
+            ):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    ci.github_json(path)
 
 
 class ChangeClassificationTests(unittest.TestCase):
@@ -633,7 +752,10 @@ class StagingBaselineTests(unittest.TestCase):
         changes = workflow.split("\n  changes:\n", 1)[1].split("\n  macos-helper:", 1)[
             0
         ]
-        self.assertIn("permissions: {contents: read, actions: read}", changes)
+        self.assertIn(
+            "permissions: {contents: read, actions: read, statuses: read, pull-requests: read}",
+            changes,
+        )
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", changes)
         self.assertNotIn("id-token: write", changes)
 

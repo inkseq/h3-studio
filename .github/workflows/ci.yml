@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly full suite on GitHub's machines in case local CI drifts; publishes nothing.
+  schedule:
+    - cron: '0 17 * * 0'
   workflow_dispatch:
     inputs:
       deploy:
@@ -52,6 +55,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request cancels the older run. Main, scheduled
+# and dispatched runs each get their own group and are never cancelled here.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # Preserve bare unittest module names for focused checks and shared fixtures.
   PYTHONPATH: ${{ github.workspace }}/tests
@@ -63,7 +72,7 @@ jobs:
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: {contents: read, actions: read}
+    permissions: {contents: read, actions: read, statuses: read, pull-requests: read}
     outputs:
       python: ${{ steps.scope.outputs.python }}
       postgres: ${{ steps.scope.outputs.postgres }}
