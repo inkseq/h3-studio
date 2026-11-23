@@ -857,7 +857,9 @@ jobs:
     if: ${{ !cancelled() && needs.publish-staging-candidate.result == 'success' && vars.SIXNINE_AWS_STAGING_DEPLOY_ROLE != '' }}
     needs: [publish-staging-candidate]
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Up to 20 min queued behind release.lock (LOCK_QUEUE_SECONDS) plus the
+    # 1900 s polling window of the release wrapper below.
+    timeout-minutes: 58
     permissions: {contents: read, id-token: write}
     concurrency: {group: sixnine-staging-deploy, cancel-in-progress: false}
     steps:
