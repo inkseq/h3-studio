@@ -19,7 +19,9 @@ there are three answers:
   reads as another account): the job stays unknown and is asked again less
   and less often, and the first turn past UNRESOLVED_ALERT_AFTER_S logs an
   error once. A time limit alone never ends it: a render the vendor did
-  accept must be collected, not written off.
+  accept must be collected, not written off. After a key rotation or an
+  account switch, submissions lost under the old account stay unknown and
+  wait for an operator.
 
 The decision reads only what is stored (the attempt's submission time, the
 job's last recorded answer and its notes in the job result), the clock and
@@ -103,6 +105,8 @@ def unresolved(runner, job, lease, attempt, outcome):
         ):
             return _never_accepted(runner, job, lease)
     else:
+        # The new error_code alone starts the count again; this keeps the notes
+        # from showing a "first not found" that no longer applies.
         note.pop("not_found_at", None)
     runner._generation_note("submission_needs_reconciliation")
     if age >= UNRESOLVED_ALERT_AFTER_S and not note.get("alerted"):

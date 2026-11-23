@@ -569,6 +569,26 @@ class HostedSubmissionUnknownTests(LedgerCase):
         self.assertNotIn("ef_key_one", one)
         self.assertRegex(one, r"^everyframe:[0-9a-f]{16}$")
 
+    def test_the_internal_notes_are_never_shown_to_the_owner(self):
+        from types import SimpleNamespace
+
+        from studio_platform.generation_services import GenerationRead
+
+        vendor = Vendor(accepts=False)
+        self.lose_the_answer(vendor)
+        self.wait(reconcile.NEVER_ACCEPTED_AFTER_S)
+        self.assertEqual(self.turn(vendor)["state"], "submission_unknown")
+        row = self.row()
+        self.assertIn("not_found_at", row["result"][reconcile.NOTE])
+        # This fixture's hand-made quote has no price breakdown; the view needs one.
+        quote = {**row["execution_plan"]["credit_quote"], "breakdown": {}}
+        row["execution_plan"] = {**row["execution_plan"], "credit_quote": quote}
+        view = GenerationRead(
+            self.repo, SimpleNamespace(tenant_id=row["tenant_id"])
+        ).public_job(row, cancellation={})
+        self.assertEqual(view["error_code"], reconcile.NOT_FOUND)
+        self.assertNotIn(reconcile.NOTE, view["result"] or {})
+
     def test_the_new_answers_are_known_error_codes(self):
         from studio_platform import generation_diagnostics, telemetry
 
