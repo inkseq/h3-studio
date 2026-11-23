@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Copy this checkout (uncommitted changes included) to the Linux filesystem and
+# run tools/local_ci.py there. Run inside WSL/Linux, or from Windows:
+#   wsl.exe -e bash tools/local_ci.sh [--full] [--jobs N] [--only gate,gate]
+# Env: LOCAL_CI_PYTHON (default ~/h3venv/bin/python), LOCAL_CI_HOME (~/h3-local-ci).
+set -euo pipefail
+
+src=$(cd "$(dirname "$0")/.." && pwd)
+python=${LOCAL_CI_PYTHON:-$HOME/h3venv/bin/python}
+home=${LOCAL_CI_HOME:-$HOME/h3-local-ci}
+
+# Resolve the git directory. A Windows worktree's .git file holds "gitdir: C:/...".
+to_linux() { case "$1" in [A-Za-z]:/*) d=${1:0:1}; echo "/mnt/${d,,}${1:2}";; *) echo "$1";; esac; }
+if [ -f "$src/.git" ]; then
+  gitdir=$(to_linux "$(sed -n 's/^gitdir: //p' "$src/.git" | tr -d '\r')")
+else
+  gitdir=$src/.git
+fi
+common=$(cd "$gitdir" && cd "$(cat commondir 2>/dev/null || echo .)" && pwd)
+head=$(git --git-dir="$gitdir" rev-parse HEAD)
+
+dest=$home/$(basename "$src")
+mkdir -p "$dest"
+[ -d "$dest/.git" ] || git -C "$dest" init -q
+# /mnt/c shows every file as executable; compare content, not mode bits.
+git -C "$dest" config core.fileMode false
+git -C "$dest" fetch -q --no-tags "$common" \
+  '+refs/heads/*:refs/remotes/src/*' '+refs/remotes/origin/main:refs/remotes/origin/main'
+git -C "$dest" -c advice.detachedHead=false checkout -q --force --detach "$head"
+# Overlay the working tree as it is, so uncommitted edits are tested too.
+rsync -a --delete --exclude=.git --exclude=node_modules --exclude=local-ci \
+  --exclude=__pycache__ --exclude='*.pyc' "$src/" "$dest/"
+
+cd "$dest"
+echo "local CI in $dest"
+set +e
+"$python" tools/local_ci.py "$@"
+code=$?
+set -e
+# Bring the receipt and logs back next to the source checkout.
+mkdir -p "$src/local-ci"
+cp -r "$dest/local-ci/." "$src/local-ci/"
+exit $code
