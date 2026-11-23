@@ -658,7 +658,11 @@ class StoreCallTests(OfflineTest):
                 self.assertGreaterEqual(self.ops("get"), 1)  # Fell back to a read.
 
     def test_a_head_that_disagrees_is_refused_without_a_read(self):
-        for field, value in (("ContentLength", 1), ("Metadata", {"sha256": "0" * 64})):
+        for field, value in (
+            ("ContentLength", 1),
+            ("ContentType", "image/gif"),
+            ("Metadata", {"sha256": "0" * 64}),
+        ):
             with self.subTest(field=field):
                 self.setUp()
                 head = self.fake.head_object
@@ -672,15 +676,69 @@ class StoreCallTests(OfflineTest):
                 self.assertEqual(self.ops("get"), 0)
                 self.assertEqual(self.ops("put"), 1)  # Its copies were never put.
 
-    def test_an_etag_that_is_not_our_md5_falls_back_to_a_full_read(self):
-        # For example a store encrypting with its own keys: proven by reading.
-        head = self.fake.head_object
-        self.fake.head_object = lambda **kwargs: {
-            **head(**kwargs),
-            "ETag": '"opaque-etag"',
-        }
+    def test_a_head_without_a_plain_md5_proof_falls_back_to_a_full_read(self):
+        # A store encrypting with its own keys, a multipart-style ETag, or no
+        # SHA-256 metadata: each object is proven by reading it back.
+        for name, change in (
+            ("opaque", lambda head: {**head, "ETag": '"opaque-etag"'}),
+            ("multipart", lambda head: {**head, "ETag": head["ETag"][:-1] + '-2"'}),
+            ("no sha256", lambda head: {**head, "Metadata": {}}),
+        ):
+            with self.subTest(name=name):
+                self.setUp()
+                head = self.fake.head_object
+                self.fake.head_object = lambda change=change, head=head, **kw: change(
+                    head(**kw)
+                )
+                self.assertEqual(self.upload()["status"], "ready")
+                self.assertEqual((self.ops("put"), self.ops("get")), (4, 4))
+
+    def test_a_put_answer_with_another_etag_falls_back_to_a_read(self):
+        # The HEAD matches our MD5 but the PUT response did not: read it back.
+        put = self.fake.put_object
+
+        def put_object(**kwargs):
+            answer = put(**kwargs)
+            if kwargs["Key"].endswith("thumb-v1.webp"):
+                answer = {**answer, "ETag": '"' + "0" * 32 + '"'}
+            return answer
+
+        self.fake.put_object = put_object
         self.assertEqual(self.upload()["status"], "ready")
-        self.assertEqual((self.ops("put"), self.ops("get")), (4, 4))
+        self.assertEqual((self.ops("put"), self.ops("get")), (4, 1))
+        thumb = [args["Key"] for op, args in self.fake.calls if op == "get"]
+        self.assertTrue(thumb[0].endswith("thumb-v1.webp"))
+
+    def test_a_recovered_multipart_object_is_checked_before_scratch_goes(self):
+        # complete() may answer a finished session from its record without
+        # reading the object, so that key is never treated as checked here.
+        selected = config(max_single_put_bytes=100)
+        self.fake = FakeMultipartS3(selected)
+        self.store = S3ObjectStore(selected, client=self.fake)
+        self.service = self.make_service()
+        save = self.service.journal._save
+
+        def stop_after_original(receipt, **options):
+            if receipt["objects"].get("model", {}).get("phase") == "multipart":
+                raise ProcessStopped()
+            return save(receipt, **options)
+
+        self.service.journal._save = stop_after_original
+        with self.assertRaises(ProcessStopped):
+            self.upload()
+        ident = self.service.list("owner", "project")[0]["id"]
+        key = self.service.journal.get("owner", ident)["objects"]["original"]["key"]
+        before = len(self.fake.calls)
+        result = self.make_service().reconcile("owner", ident, interrupted=True)
+        self.assertEqual(result["status"], "ready")
+        receipt = self.service.journal.get("owner", ident)
+        self.assertEqual(receipt["scratch_cleanup"]["phase"], "complete")
+        reads = [
+            op
+            for op, args in self.fake.calls[before:]
+            if op in ("head", "get") and args.get("Key") == key
+        ]
+        self.assertIn("get", reads)  # Read back before its scratch was removed.
 
     def test_bytes_damaged_on_the_way_are_never_kept_or_retried(self):
         put = self.fake.put_object

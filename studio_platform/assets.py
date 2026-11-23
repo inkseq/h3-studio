@@ -646,7 +646,6 @@ class AssetService(AssetSourcePreparation):
     def _write_object(
         self, receipt, role, *, interrupted=False, renditions=False, defer_save=False
     ):
-        """Returns the verified key; defer_save leaves that state to the caller."""
         if renditions and role not in RENDITIONS:
             raise AssetConflict("rendition_original_identity_changed")
         save = self.journal.save_renditions if renditions else self.journal.save
@@ -727,11 +726,12 @@ class AssetService(AssetSourcePreparation):
                 result = confirm_put(self, spec, written, md5)
             else:  # Unknown outcomes only read back the existing key, never retry.
                 result = self._verify_stored(spec)
+        checked = spec["phase"] != "multipart"  # complete() may not read it back.
         receipt["asset"][role] = asdict(result)
         spec["phase"] = "verified"
-        if not defer_save:
+        if not (defer_save and checked):
             save(receipt)
-        return spec["key"]
+        return spec["key"] if checked else None  # Only a key this call checked.
 
     def _run(self, receipt, *, interrupted=False):
         with self._operation(receipt["id"]):

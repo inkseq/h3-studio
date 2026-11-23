@@ -53,9 +53,10 @@ def confirm_put(service, spec, written, md5):
     not a plain MD5 (multipart, a store encrypting with its own keys) or a
     missing SHA-256 falls back to the full read-back.
     """
-    from .storage import IntegrityError, ObjectInfo, S3ObjectStore
+    from .storage import IntegrityError, ObjectInfo
 
-    if written is None or not isinstance(service.store, S3ObjectStore):
+    provider = getattr(getattr(service.store, "config", None), "provider", None)
+    if written is None or provider not in ("r2", "aws-s3"):
         return service._verify_stored(spec)
     info = service.store.stat(spec["key"])
     if (
@@ -81,8 +82,10 @@ def confirm_put(service, spec, written, md5):
 def write_objects(service, receipt, *, interrupted=False):
     """Store the receipt's objects: the original, then its copies together.
 
-    Returns the keys this call verified. The caller saves the receipt next (as
-    ready, or as failed), so the last verified state rides on that save.
+    Returns the keys this call itself checked (a HEAD proof or a full read),
+    never a multipart object `complete()` may return from its record. The
+    caller saves the receipt next (as ready, or as failed), so the last
+    verified state rides on that save.
 
     One object was a conditional put, a head and a read-back, about 2 s to the
     object store from the app, and a picture has four: 6 to 8 s one after
@@ -99,7 +102,8 @@ def write_objects(service, receipt, *, interrupted=False):
     roles = [role for role in ASSET_OBJECT_ROLES if role in receipt["objects"]]
     fresh = set()
     if "original" in roles:
-        # Its verified state is saved with the copies' intents (or as ready).
+        # A single PUT's verified state is saved with the copies' intents (or
+        # as ready); a multipart original is saved verified at once.
         fresh.add(
             service._write_object(
                 receipt, "original", interrupted=interrupted, defer_save=True
@@ -107,7 +111,7 @@ def write_objects(service, receipt, *, interrupted=False):
         )
     copies = [r for r in roles if r != "original"]
     fresh.update(_write_copies(service, receipt, copies, interrupted))
-    return frozenset(fresh)
+    return frozenset(key for key in fresh if key)
 
 
 def _write_copies(service, receipt, roles, interrupted):
