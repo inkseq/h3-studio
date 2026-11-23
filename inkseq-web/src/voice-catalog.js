@@ -28,3 +28,16 @@ export function shownVoices(voices, { gender = '', age = '' } = {}, chosenId = '
 // A designed voice is a sample only; an older server that does not say can speak them all.
 export const voiceSpeaks = (voices, id) =>
   !!id && voices.find((voice) => voice.id === id)?.speaks !== false;
+
+/** The voices to offer: the story's own characters first, then the catalog, each id once. */
+export function voiceOverChoices(cast = [], catalog = []) {
+  const known = new Set(catalog.map((voice) => voice.id));
+  const seen = new Set();
+  const people = cast
+    .filter((c) => c.voiceId && known.has(c.voiceId) && !seen.has(c.voiceId) && seen.add(c.voiceId))
+    .map((c) => ({ id: c.voiceId, label: c.name }));
+  const voices = catalog
+    .filter((voice) => !seen.has(voice.id))
+    .map((voice) => ({ id: voice.id, label: voice.name }));
+  return { people, voices };
+}
