@@ -15,15 +15,16 @@ $ruff python tools/check_maintainability.py --base-ref "$base" >/dev/null \
 PYTHONPATH=tests $ruff python -m unittest -q test_ci_changes test_ci_test_shards 2>/dev/null \
   || { echo "pre-push: change classifier tests failed"; exit 1; }
 
-# For each pushed commit with a passing local CI receipt, post the `local-ci`
-# GitHub status once the push lands, so pull request CI skips the test gates.
+# A pushed commit that needs any test gate must have passed tools/local_ci.sh.
+# GitHub does not run those tests for people's pull requests. Once the push
+# lands, the `local-ci` status is posted in the background so the PR goes green.
 while read -r _ sha _ _; do
   case $sha in *[!0]*) ;; *) continue ;; esac  # branch deletion
+  $uv python tools/local_ci.py --check "$sha" || exit 1
   if [ -f "local-ci/${sha:0:12}.json" ]; then
+    mkdir -p local-ci
     nohup $uv python tools/local_ci.py --report "$sha" --wait 120 \
       </dev/null >>local-ci/report.log 2>&1 &
-    echo "pre-push: local CI receipt found; posting its status after the push"
-  else
-    echo "pre-push: no local CI receipt for ${sha:0:12}; GitHub will run the tests (tools/local_ci.sh)"
+    echo "pre-push: local CI passed ${sha:0:12}; posting its status after the push"
   fi
 done

@@ -245,6 +245,43 @@ def run_gate(name, steps, logs):
     return {"gate": name, "ok": ok, "seconds": seconds, "log": str(log.relative_to(ROOT))}
 
 
+def receipt_problem(sha, run=subprocess.run):
+    """None when local CI passed this exact commit cleanly, else why not."""
+    try:
+        receipt = json.loads((ROOT / "local-ci" / f"{sha[:12]}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "no local CI receipt"
+    if receipt.get("head") != sha or receipt.get("dirty") or receipt.get("only") or not receipt.get("passed"):
+        return "local CI was not a clean, complete, passing run"
+    # Gates were chosen from the diff against the base; a base off main
+    # (e.g. --base HEAD) could have selected too little.
+    full = (receipt.get("selection") or {}).get("category") == "full"
+    on_main = run(["git", "merge-base", "--is-ancestor", str(receipt.get("base")), "origin/main"],
+                  cwd=ROOT, capture_output=True).returncode == 0
+    if not (full or on_main):
+        return "local CI chose its gates against a base that is not on main"
+    return None
+
+
+def check(sha, run=subprocess.run):
+    """For the pre-push hook: a commit that needs any gate needs a passing receipt."""
+    sha = git("rev-parse", sha)
+    # The pushed commit need not be checked out (git push origin other-branch).
+    raw = subprocess.run(["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-status",
+                          "-z", git("merge-base", "origin/main", sha), sha, "--"],
+                         cwd=ROOT, check=True, capture_output=True).stdout
+    rows = ci_changes.parse_diff(raw)
+    selection = ci_changes.classify(rows) if rows else {gate: False for gate in ci_changes.GATES}
+    if not any(selection[gate] for gate in ci_changes.GATES):
+        return 0
+    problem = receipt_problem(sha, run)
+    if problem:
+        print(f"local-ci: {sha[:12]}: {problem}. Run tools/local_ci.sh first "
+              "(emergency only: git push --no-verify).")
+        return 1
+    return 0
+
+
 def report(sha, wait, *, run=subprocess.run, sleep=time.sleep, clock=time.time):
     """Post the `local-ci` commit status for a clean, complete, passing receipt.
 
@@ -254,23 +291,11 @@ def report(sha, wait, *, run=subprocess.run, sleep=time.sleep, clock=time.time):
     access; posts nothing for a dirty, partial or failing run.
     """
     sha = git("rev-parse", sha)
-    path = ROOT / "local-ci" / f"{sha[:12]}.json"
-    try:
-        receipt = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        print(f"local-ci report: no receipt for {sha[:12]}")
+    problem = receipt_problem(sha, run)
+    if problem:
+        print(f"local-ci report: {sha[:12]}: {problem}")
         return 1
-    if receipt.get("head") != sha or receipt.get("dirty") or receipt.get("only") or not receipt.get("passed"):
-        print(f"local-ci report: {sha[:12]} was not a clean, complete, passing run")
-        return 1
-    # Gates were chosen from the diff against the base; a base off main
-    # (e.g. --base HEAD) could have selected too little.
-    full = (receipt.get("selection") or {}).get("category") == "full"
-    on_main = run(["git", "merge-base", "--is-ancestor", str(receipt.get("base")), "origin/main"],
-                  cwd=ROOT, capture_output=True).returncode == 0
-    if not (full or on_main):
-        print(f"local-ci report: {sha[:12]} gates were chosen against a base that is not on main")
-        return 1
+    receipt = json.loads((ROOT / "local-ci" / f"{sha[:12]}.json").read_text(encoding="utf-8"))
     gates = len(receipt.get("results") or [])
     description = f"{gates} gates passed locally in {receipt.get('minutes')} min"
     command = ["gh", "api", "-X", "POST", f"repos/{ci_changes.REPOSITORY}/statuses/{sha}",
@@ -297,7 +322,11 @@ def main(argv=None):
     parser.add_argument("--report", metavar="SHA",
                         help="post the local-ci GitHub status for this pushed commit's receipt; runs nothing")
     parser.add_argument("--wait", type=int, default=0, help="with --report: seconds to retry until the push lands")
+    parser.add_argument("--check", metavar="SHA",
+                        help="exit 1 if this commit needs gates and has no passing receipt; runs nothing")
     args = parser.parse_args(argv)
+    if args.check:
+        return check(args.check)
     if args.report:
         return report(args.report, args.wait)
 

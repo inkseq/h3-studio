@@ -94,12 +94,13 @@ class TestedInPullRequestTests(unittest.TestCase):
         self.assertTrue(result["postgres"])
         self.assertNotIn("tested_in_pr", result)
 
-    def plan_pull_request(self, tested, user_type="User"):
+    def plan_pull_request(self, tested, user_type="User", labels=()):
         event = {
             "pull_request": {
                 "base": {"sha": BASE},
                 "head": {"sha": "e" * 40},
                 "user": {"type": user_type},
+                "labels": [{"name": name} for name in labels],
             }
         }
         with (
@@ -113,20 +114,37 @@ class TestedInPullRequestTests(unittest.TestCase):
         reused.assert_not_called()
         return result, local
 
-    def test_a_pull_request_runs_its_tests_unless_local_ci_passed_its_head(self):
-        result, local = self.plan_pull_request(False)
-        self.assertTrue(result["python"])
-        self.assertTrue(result["containers"])
-        self.assertNotIn("tested_locally", result)
-        local.assert_called_once_with("e" * 40, wait=ci.LOCAL_CI_WAIT_SECONDS)
-        result, _ = self.plan_pull_request(True)
+    def test_a_pull_request_skips_every_gate_once_local_ci_passed_its_head(self):
+        result, local = self.plan_pull_request(True)
         self.assertFalse(any(result[gate] for gate in ci.GATES))
         self.assertTrue(result["tested_locally"])
         self.assertEqual(result["action"], "check")
+        local.assert_called_once_with("e" * 40, wait=ci.LOCAL_CI_WAIT_SECONDS)
 
-    def test_bot_pull_requests_do_not_wait_for_local_ci(self):
-        _, local = self.plan_pull_request(False, user_type="Bot")
+    def test_a_persons_pull_request_without_local_ci_fails_fast(self):
+        with self.assertRaisesRegex(ValueError, "^local_ci_required"):
+            self.plan_pull_request(False)
+        with self.assertRaisesRegex(ValueError, "^local_ci_required"):
+            self.plan_pull_request(False, labels=["when:before-launch"])
+
+    def test_the_label_or_a_bot_author_lets_github_run_the_tests(self):
+        result, _ = self.plan_pull_request(False, labels=[ci.GITHUB_TESTS_LABEL])
+        self.assertTrue(result["python"])
+        self.assertTrue(result["containers"])
+        self.assertNotIn("tested_locally", result)
+        result, local = self.plan_pull_request(False, user_type="Bot")
+        self.assertTrue(result["python"])
         local.assert_called_once_with("e" * 40, wait=0)
+
+    def test_a_docs_only_pull_request_needs_no_local_ci(self):
+        event = {"pull_request": {"base": {"sha": BASE}, "head": {"sha": "e" * 40}}}
+        with (
+            patch.object(ci, "git_changes", return_value=[("M", "README.md")]),
+            patch.object(ci, "tested_locally") as local,
+        ):
+            result = ci.plan("pull_request", event, SHA, "refs/pull/1/merge", Path("."))
+        self.assertEqual(result["category"], "docs")
+        local.assert_not_called()
 
     def test_schedule_runs_everything_and_publishes_nothing(self):
         result = ci.plan("schedule", {}, SHA, MAIN, Path("."))

@@ -18,6 +18,9 @@ else
 fi
 common=$(cd "$gitdir" && cd "$(cat commondir 2>/dev/null || echo .)" && pwd)
 head=$(git --git-dir="$gitdir" rev-parse HEAD)
+# Turn on the pre-push gate for this clone if nobody has yet.
+git --git-dir="$common" config core.hooksPath >/dev/null \
+  || git --git-dir="$common" config core.hooksPath tools/git-hooks
 
 dest=$home/$(basename "$src")
 mkdir -p "$dest"

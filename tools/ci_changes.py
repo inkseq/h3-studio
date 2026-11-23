@@ -78,6 +78,8 @@ RUNS_PER_PAGE = 10
 LOCAL_CI_CONTEXT = "local-ci"
 LOCAL_CI_WAIT_SECONDS = 180
 LOCAL_CI_POLL_SECONDS = 15
+# Escape hatch: this label lets GitHub run the tests for a person's pull request.
+GITHUB_TESTS_LABEL = "ci:github"
 API_PREFIXES = ("/actions/", "/commits/", "/git/commits/")
 
 
@@ -420,10 +422,15 @@ def plan(event_name: str, event: dict, head: str, ref: str, root: Path) -> dict:
             result[gate] for gate in GATES
         ):
             pull = event.get("pull_request") or {}
-            # Bots (Dependabot, Renovate) never post local CI; don't wait for them.
-            wait = 0 if (pull.get("user") or {}).get("type") == "Bot" else LOCAL_CI_WAIT_SECONDS
-            if tested_locally((pull.get("head") or {}).get("sha"), wait=wait):
+            # Bots (Dependabot, Renovate) never post local CI; GitHub tests them.
+            bot = (pull.get("user") or {}).get("type") == "Bot"
+            labels = {(label or {}).get("name") for label in pull.get("labels") or ()}
+            if tested_locally((pull.get("head") or {}).get("sha"), wait=0 if bot else LOCAL_CI_WAIT_SECONDS):
                 result.update({gate: False for gate in GATES}, tested_locally=True)
+            elif not bot and GITHUB_TESTS_LABEL not in labels:
+                # Tests run locally (tools/local_ci.sh), not on GitHub's machines.
+                raise ValueError("local_ci_required: run tools/local_ci.sh and push again "
+                                 "(or add the ci:github label and re-run)")
     if event_name == 'push' and ref == 'refs/heads/main':
         try:
             baseline = staging_platform_baseline(root, head)
