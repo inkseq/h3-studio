@@ -484,6 +484,36 @@ def service_release(
     )
 
 
+def attach_guard(repo, scope, reference_id, deadline, *, service=REFERENCE_TYPE):
+    """Guided.mutate guard for a charged attachment: refuse it once it is too late.
+
+    It runs inside the attach transaction, after owner_reference_gate, the lock
+    recovery takes before it settles a hold. So either the attachment commits
+    first and recovery captures it, or recovery ends the hold first and this
+    refuses: past the ledger-clock deadline, or once the hold has a terminal entry.
+    """
+
+    def check(connection):
+        if repo.clock() > deadline:
+            raise credits.CreditError("credit_attach_closed")
+        if not credits._ready(connection):
+            raise credits.CreditError("credit_attachment_outcome_unconfirmed")
+        user = credits._user(connection, scope.tenant_id, scope.owner_id)
+        ended = connection.execute(
+            select(entries.c.id).where(
+                entries.c.tenant == scope.tenant_id,
+                entries.c.user_id == user["id"],
+                entries.c.reference_type == service,
+                entries.c.reference_id == reference_id,
+                entries.c.kind.in_(("capture", "release")),
+            )
+        ).first()
+        if ended is not None:
+            raise credits.CreditError("credit_attach_closed")
+
+    return check
+
+
 def settle_stale(
     connection, repo, scope, reference_id, *, binding, service=REFERENCE_TYPE
 ):

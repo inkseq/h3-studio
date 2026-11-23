@@ -6,6 +6,7 @@ anything unproven stays open.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import time
 import unittest
 from unittest.mock import patch
 
@@ -60,6 +61,19 @@ class RouteRecovery:
             self.repo.clock = lambda: clock() + seconds
 
         return wait
+
+    def sweep_inside_attach(self, prefix):
+        """Recovery settles the hold while the request waits inside its attach edit."""
+        original, swept = self.app.state.guided.mutate, []
+
+        def stalled(principal, project_id, body, key=None, **kwargs):
+            if key and key.startswith(prefix):
+                swept.append(self.sweep())
+            return original(principal, project_id, body, key, **kwargs)
+
+        self.app.state.guided.mutate = stalled
+        self.addCleanup(setattr, self.app.state.guided, "mutate", original)
+        return swept
 
     def rows(self, service_name):
         with self.repo.engine.connect() as connection:
@@ -277,6 +291,43 @@ class PictureHoldRecoveryTests(RouteRecovery, unittest.TestCase):
             self.code(self.draw("pic-late-0001")), "story_chat_image_released"
         )
 
+    def test_a_request_stalled_inside_its_attach_edit_never_lands(self):
+        # Past every check before the edit, the request stalls (a lock wait, a
+        # paused process) while recovery releases its hold. The edit refuses.
+        swept = self.sweep_inside_attach("story-chat-image-pic-")
+        late = self.draw("pic-stall-0001")
+        self.assertEqual(swept, [{**NOTHING, "released": 1}])
+        self.assertEqual(late.status_code, 504, late.text)
+        self.assertIs(late.json()["detail"]["nothing_charged"], True)
+        self.assertEqual(self.balance(), (100, 0))
+        self.assert_released_once(
+            "story_chat_image", "story_chat_image:pic-stall-0001", 5
+        )
+        with self.repo.engine.connect() as connection:
+            keys = set(connection.execute(select(receipts.c.key)).scalars())
+        self.assertNotIn("story-chat-image-pic-stall-0001", keys)
+        project = self.client.get("/v1/projects/" + self.story["project_id"]).json()
+        self.assertNotIn(
+            "image-pic-stall-0001", [e["id"] for e in project["project"]["entities"]]
+        )
+        self.assertEqual(
+            self.code(self.draw("pic-stall-0001")), "story_chat_image_released"
+        )
+
+    def test_a_late_refusal_whose_release_fails_does_not_claim_nothing_charged(self):
+        self.images.during = self.provider_takes(service.ATTACH_DEADLINE_SECONDS + 1)
+        with patch.object(
+            service,
+            "service_release",
+            side_effect=credits.CreditError("credit_service_unavailable", 503),
+        ):
+            late = self.draw("pic-late-0002")
+        self.assertEqual(late.status_code, 504, late.text)
+        self.assertNotIn("nothing_charged", late.json()["detail"])
+        self.assertEqual(self.balance(), (100, 5))
+        self.assertEqual(self.sweep(), {**NOTHING, "released": 1})
+        self.assertEqual(self.balance(), (100, 0))
+
 
 class VoiceHoldRecoveryTests(RouteRecovery, unittest.TestCase):
     payload = speech_fixtures.SpeechBillingTests.payload
@@ -367,6 +418,20 @@ class VoiceHoldRecoveryTests(RouteRecovery, unittest.TestCase):
         self.assertEqual(self.sweep(), NOTHING)
         self.assertEqual(self.speak().json()["detail"]["code"], "speech_released")
 
+    def test_a_request_stalled_inside_its_attach_edit_never_lands(self):
+        swept = self.sweep_inside_attach("speech-v1:attach:")
+        late = self.speak()
+        self.assertEqual(swept, [{**NOTHING, "released": 1}])
+        self.assertEqual(late.status_code, 502, late.text)
+        self.assertEqual(late.json()["detail"]["code"], "speech_store_failed")
+        self.assertIs(late.json()["detail"]["nothing_charged"], True)
+        self.assertEqual(self.balance(), (100, 0))
+        self.assert_released_once("speech", "speech:speech-paid-0001", 2)
+        with self.repo.engine.connect() as connection:
+            keys = set(connection.execute(select(receipts.c.key)).scalars())
+        self.assertNotIn("speech-v1:attach:speech-paid-0001", keys)
+        self.assertEqual(self.speak().json()["detail"]["code"], "speech_released")
+
     def test_free_requests_have_no_deadline_and_no_hold(self):
         self.policy(False)
         with self.slow_voice(service.ATTACH_DEADLINE_SECONDS + 1):
@@ -385,7 +450,7 @@ class HoldRecoveryCoreTests(unittest.TestCase):
         self.addCleanup(self.f.tearDown)
         self.repo, self.scope = self.f.repo, self.f.scope
 
-    def start(self, binding=None, **changes):
+    def start(self, binding=None, project_id=None, **changes):
         """The immutable start receipt the picture route writes before drawing."""
         binding = binding or self.f.binding
         marker = {
@@ -402,7 +467,7 @@ class HoldRecoveryCoreTests(unittest.TestCase):
                     tenant=self.scope.tenant_id,
                     owner=self.scope.owner_id,
                     actor=self.scope.actor_id,
-                    project_id=self.scope.project_id,
+                    project_id=project_id or self.scope.project_id,
                     key="story-chat-image-start-" + binding["request_id"],
                     fingerprint="5" * 64,
                     created_at=self.f.now,
@@ -416,6 +481,14 @@ class HoldRecoveryCoreTests(unittest.TestCase):
                     },
                 )
             )
+
+    def hold(self, request_id, **start):
+        """One more charged picture request with its hold and start receipt."""
+        self.f.binding = {**self.f.binding, "request_id": request_id}
+        self.f.reference = "story_chat_image:" + request_id
+        self.f.call(service.service_hold)
+        self.start(**start)
+        self.f.now += 1
 
     def grow_old(self, seconds=OLD):
         self.f.now += seconds
@@ -543,6 +616,125 @@ class HoldRecoveryCoreTests(unittest.TestCase):
         self.assertEqual(self.terminals(), [("release", "stale_unattached")])
         self.assertEqual(self.f.totals(), (100, 20, 7))
         self.assertNotIn(self.scope.owner_id, "".join(logs.output))
+
+    def test_holds_it_cannot_prove_never_keep_newer_ones_waiting(self):
+        for number in range(4):
+            self.hold(f"request_bad{number}", input_hash="b" * 64)
+        self.hold("request_dead1")
+        self.hold("request_dead2")
+        self.grow_old()
+        with patch.object(recovery, "BATCH", 3), self.assertLogs(recovery.__name__):
+            counts = recovery.sweep(self.repo)
+        self.assertEqual(counts, {"captured": 0, "released": 2, "left_open": 4})
+        self.assertEqual(self.f.totals(), (100, 20, 9))
+
+    def test_a_pass_out_of_time_resumes_where_it_stopped_and_then_wraps(self):
+        for number in range(4):
+            self.hold(f"request_bad{number}", input_hash="b" * 64)
+        self.hold("request_dead1")
+        self.hold("request_dead2")
+        self.grow_old()
+        ticks, state = iter(range(1000)), {}
+
+        def run():
+            # Each look at the time costs one tick: two holds per pass.
+            return recovery.sweep(
+                self.repo, state, budget_s=2, clock=lambda: next(ticks)
+            )
+
+        with patch.object(recovery, "BATCH", 3), self.assertLogs(recovery.__name__):
+            passes = [run() for _ in range(4)]
+        self.assertEqual(
+            passes,
+            [
+                {**NOTHING, "left_open": 2},
+                {**NOTHING, "left_open": 2},
+                {**NOTHING, "released": 2},
+                {**NOTHING, "left_open": 2},
+            ],
+        )
+        self.assertEqual(self.f.totals(), (100, 20, 9))
+
+    def test_a_request_that_settles_after_the_prefilter_is_left_alone(self):
+        self.hold("request_own1")
+        self.f.attach()
+        delivered = self.f.reference, self.f.binding
+        self.hold("request_own2")
+        self.grow_old()
+        with self.repo.engine.connect() as connection:
+            found = recovery.stale_holds(connection, self.repo.clock())
+        self.assertEqual(len(found), 2)
+        # Both requests end on their own between the prefilter and settle().
+        self.f.call(service.service_release, reason="provider_failed")
+        self.f.reference, self.f.binding = delivered
+        self.f.call(service.service_capture)
+        self.assertEqual(
+            [recovery.settle(self.repo, hold) for hold in found], [None] * 2
+        )
+        self.assertEqual(
+            sorted(self.terminals()),
+            [("capture", "Story image captured"), ("release", "provider_failed")],
+        )
+        self.assertEqual(self.f.totals(), (95, 0, 5))
+
+    def test_the_start_receipt_is_told_apart_by_the_hold_it_froze(self):
+        # The same request id also started in another project of the owner.
+        self.f.call(service.service_hold)
+        self.start(project_id="project-2", card_id="character-two")
+        self.start()
+        self.grow_old()
+        self.assertEqual(recovery.sweep(self.repo), {**NOTHING, "released": 1})
+        self.assertEqual(self.f.totals(), (100, 0, 3))
+
+    def test_two_start_receipts_that_both_fail_to_match_stay_open(self):
+        self.f.call(service.service_hold)
+        self.start(project_id="project-2")
+        self.start(input_hash="b" * 64)
+        self.grow_old()
+        with self.assertLogs(recovery.__name__, "WARNING"):
+            self.assertEqual(recovery.sweep(self.repo), {**NOTHING, "left_open": 1})
+        self.assertEqual(self.f.totals(), (100, 5, 2))
+
+    def test_count_reports_what_a_pass_would_do_and_writes_nothing(self):
+        self.hold("request_dead1")
+        self.hold("request_kept1")
+        self.f.attach()
+        self.hold("request_bad1", input_hash="b" * 64)
+        self.grow_old()
+
+        def rows():
+            with self.repo.engine.connect() as connection:
+                return connection.execute(
+                    select(func.count()).select_from(entries)
+                ).scalar_one()
+
+        before = rows()
+        counts = recovery.count(self.repo)
+        self.assertEqual(counts, {"captured": 1, "released": 1, "left_open": 1})
+        self.assertEqual(rows(), before)
+        self.assertEqual(self.terminals(), [])
+        with self.assertLogs(recovery.__name__):
+            self.assertEqual(recovery.sweep(self.repo), counts)
+
+    def test_a_busy_owner_is_left_for_a_later_pass_on_postgres(self):
+        if self.repo.engine.dialect.name != "postgresql":
+            self.skipTest("lock waits are bounded on PostgreSQL only")
+        from studio_platform.content_lifecycle import owner_reference_gate
+
+        self.f.call(service.service_hold)
+        self.start()
+        self.grow_old()
+        with self.repo.engine.connect() as busy:
+            busy.begin()
+            owner_reference_gate(busy, self.scope.tenant_id, self.scope.owner_id)
+            started = time.monotonic()
+            with self.assertLogs(recovery.__name__, "WARNING"):
+                counts = recovery.sweep(self.repo)
+            waited = time.monotonic() - started
+            busy.rollback()
+        self.assertEqual(counts, {**NOTHING, "left_open": 1})
+        self.assertLess(waited, recovery.LOCK_TIMEOUT_MS / 1000 + 5)
+        self.assertEqual(recovery.sweep(self.repo), {**NOTHING, "released": 1})
 
     def test_voice_hold_without_its_start_receipt_stays_open(self):
         voice = speech_core_fixtures.SpeechCreditTests()

@@ -318,15 +318,16 @@ class SpeechRequest:
         )
 
     def attach(self, asset_id, title, provenance):
+        # Checked inside the attach transaction, under the lock recovery takes: a
+        # charged clip never lands after its deadline or after its hold ended.
+        guard = (
+            None
+            if self.deadline is None
+            else service_credits.attach_guard(
+                self.repo, self.scope, self.reference, self.deadline, service="speech"
+            )
+        )
         for _ in range(3):
-            if self.deadline is not None and self.repo.clock() > self.deadline:
-                # Recovery may settle this hold from now on: never deliver late.
-                released = self.release("stale_unattached")
-                fail(
-                    "speech_store_failed",
-                    502,
-                    **({"nothing_charged": True} if released else {}),
-                )
             try:
                 row = self.read()
                 self.app.state.guided.mutate(
@@ -350,6 +351,17 @@ class SpeechRequest:
                     },
                     self.attach_key,
                     receipt_channel="speech",
+                    guard=guard,
+                )
+            except credits.CreditError as error:
+                if error.code != "credit_attach_closed":
+                    fail("speech_outcome_unconfirmed")
+                # Too late: recovery may settle this hold, so never deliver it.
+                released = self.release("stale_unattached")
+                fail(
+                    "speech_store_failed",
+                    502,
+                    **({"nothing_charged": True} if released else {}),
                 )
             except (ValueError, NotFound) as error:
                 return self.refused_attachment(

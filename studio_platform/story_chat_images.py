@@ -557,6 +557,12 @@ class ServiceCreditBilling:
             "service_release", scope, reference, binding=binding, reason=reason
         )
 
+    def attach_guard(self, scope, reference, deadline):
+        """The in-transaction check that refuses a charged picture once too late."""
+        from .service_credits import attach_guard
+
+        return attach_guard(self.app.state.repository, scope, reference, deadline)
+
 
 __all__ = [
     "MODEL",

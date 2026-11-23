@@ -967,14 +967,18 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
                 pass  # never in the way of this picture or its credit hold
 
         def release(reason):
+            """True when nothing is charged for this request: no hold, or it is released."""
             # Only the request that created the hold may release it.
-            if held is None or not held["created"]:
-                return
+            if held is None:
+                return True
+            if not held["created"]:
+                return False
             try:
                 charges.release(scope, reference, binding, reason)
             except CreditError:
                 # An unconfirmed attachment outcome keeps the hold for receipt recovery.
-                pass
+                return False
+            return True
 
         if holder["image"] is None:
             holder["image"] = configured_image_client(settings)
@@ -1092,11 +1096,14 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
                 _fail(error.code, error.status, nothing_charged=True)
             raise
         image_id = "image-" + request_id
+        # Checked inside the attach transaction, under the lock recovery takes: a
+        # charged picture never lands after its deadline or after its hold ended.
+        guard = (
+            None
+            if held is None or not hasattr(charges, "attach_guard")
+            else charges.attach_guard(scope, reference, deadline)
+        )
         for _attempt in range(PICTURE_COMMIT_TRIES):
-            if held is not None and app.state.repository.clock() > deadline:
-                # Recovery may settle this hold from now on: never deliver late.
-                release("stale_unattached")
-                _fail("image_upstream_timeout", 504, nothing_charged=True)
             row = read(principal, project_id, "projects:write")
             project = row["payload"]
             chat = chat_of(project)
@@ -1135,6 +1142,17 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
                     },
                     # The immutable edit receipt is the attachment proof capture verifies.
                     attach_key,
+                    guard=guard,
+                )
+            except CreditError as error:
+                if error.code != "credit_attach_closed":
+                    _fail("story_chat_image_outcome_unconfirmed", 502)
+                # Too late: recovery may settle this hold, so never deliver it.
+                released = release("stale_unattached")
+                _fail(
+                    "image_upstream_timeout",
+                    504,
+                    **({"nothing_charged": True} if released else {}),
                 )
             except Conflict as error:
                 if str(error) != "document_version_conflict":
