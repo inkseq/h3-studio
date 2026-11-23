@@ -16,10 +16,14 @@ from __future__ import annotations
 import json
 import queue
 import threading
+import time
 
 from fastapi import HTTPException
 
 HEARTBEAT_SECONDS = 15
+# The whole model phase of one turn, both attempts included (#1186). The HTTP read
+# timeout is per read, so a stream that keeps trickling would otherwise never end.
+TURN_SECONDS = 240
 _END = object()
 
 
@@ -99,8 +103,12 @@ def reply_so_far(partial):
     return "".join(out)
 
 
-def call_model(client, call, options, progress=None):
-    """generate(), or generate_stream() reporting the reply as it arrives."""
+def call_model(client, call, options, progress=None, deadline=None):
+    """generate(), or generate_stream() reporting the reply as it arrives.
+
+    `deadline` (time.monotonic()) stops a stream that is still writing; a plain
+    generate() returns in one read, which the HTTP read timeout already bounds.
+    """
     if progress is None:
         return client.generate(*call, **options)
     progress("progress", step="thinking")
@@ -112,6 +120,8 @@ def call_model(client, call, options, progress=None):
         if reply:
             progress("reply", text=reply)
 
+    if deadline is not None:
+        options = {**options, "deadline": deadline}
     return client.generate_stream(*call, **options, on_text=seen)
 
 
@@ -120,14 +130,19 @@ def call_model(client, call, options, progress=None):
 AGAIN = frozenset({"empty_or_blocked", "story_chat_plan_invalid"})
 
 
-def planned(client, call, options, progress, parse):
-    """parse(the model's text); asks once more when the answer was withheld or cut off."""
+def planned(client, call, options, progress, parse, deadline=None):
+    """parse(the model's text); asks once more when the answer was withheld or cut off.
+
+    Never asks again once `deadline` has passed: the turn has a total time limit.
+    """
     try:
-        return parse(call_model(client, call, options, progress)["text"])
+        return parse(call_model(client, call, options, progress, deadline)["text"])
     except Exception as error:
         if getattr(error, "code", None) not in AGAIN:
             raise
-    return parse(call_model(client, call, options, progress)["text"])
+        if deadline is not None and time.monotonic() >= deadline:
+            raise
+    return parse(call_model(client, call, options, progress, deadline)["text"])
 
 
 def stream_turn(run, *, heartbeat=HEARTBEAT_SECONDS):
