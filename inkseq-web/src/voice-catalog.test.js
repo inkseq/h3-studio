@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { shownVoices, voiceFilters, voiceSpeaks } from './voice-catalog.js';
+import { shownVoices, voiceFilters, voiceOverChoices, voiceSpeaks } from './voice-catalog.js';
 
 const voices = [
   { id: 'a', gender: 'female', age: 'adult', speaks: true },
@@ -48,4 +48,25 @@ test('a designed voice cannot say a line', () => {
   assert.equal(voiceSpeaks(voices, 'd'), true);
   assert.equal(voiceSpeaks(voices, ''), false);
   assert.equal(voiceSpeaks(voices, 'gone'), true);
+});
+
+test('voice-over offers the cast first, each voice once, only voices the catalog has', () => {
+  const catalog = [
+    { id: 'v1', name: 'Mara' },
+    { id: 'v2', name: 'Theo' },
+    { id: 'v3', name: 'Ines' },
+  ];
+  const cast = [
+    { name: 'Old fisherman', voiceId: 'v2' },
+    { name: 'His son', voiceId: 'v2' },
+    { name: 'Ghost', voiceId: 'gone' },
+    { name: 'Narrator', voiceId: '' },
+  ];
+  const { people, voices } = voiceOverChoices(cast, catalog);
+  assert.deepEqual(people, [{ id: 'v2', label: 'Old fisherman' }]);
+  assert.deepEqual(
+    voices.map((v) => v.id),
+    ['v1', 'v3'],
+  );
+  assert.deepEqual(voiceOverChoices(undefined, undefined), { people: [], voices: [] });
 });
