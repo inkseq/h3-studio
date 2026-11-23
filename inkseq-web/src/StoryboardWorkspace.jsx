@@ -446,7 +446,13 @@ function StageNav({ stage, stages, onChange, flow }) {
 // change between stories. The waiting page has the same header and preview as the real one.
 function StoryFilmEditor({ chapterId, chapters, onChapter, opening, onClose }) {
   const { t } = useI18n();
-  const { dispatch } = useStoryboardUI();
+  const { state, dispatch, adapter } = useStoryboardUI();
+  // Voice-over needs the server's voices, its quote and its line maker (h3-studio#997).
+  const speech =
+    adapter?.readVoices && adapter?.quoteSpeech && adapter?.speakLine
+      ? { read: adapter.readVoices, quote: adapter.quoteSpeech, speak: adapter.speakLine }
+      : null;
+  const cast = state.profiles.filter((p) => p.type === 'character' && p.voiceId);
   // Each chapter gets a fresh editor, so the picker is rebuilt too: keep the keyboard on it.
   const refocus = useRef(false),
     pickerNode = useRef(null);
@@ -500,6 +506,8 @@ function StoryFilmEditor({ chapterId, chapters, onChapter, opening, onClose }) {
         chapterPicker={picker}
         onClose={onClose}
         onUploadAudio={(files) => dispatch({ type: 'uploadFiles', files })}
+        speech={speech}
+        cast={cast}
       />
     </React.Suspense>
   );

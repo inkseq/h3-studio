@@ -752,6 +752,7 @@ export default function StoryboardConnected({
     drawShotPicture: cloud.drawShotPicture,
     readVoices: cloud.readVoices,
     speakLine: cloud.speakLine,
+    quoteSpeech: cloud.quoteSpeech,
     designVoice: cloud.designVoice,
     keepVoiceDesign: cloud.keepVoiceDesign,
     chooseCatalogVoice: cloud.chooseCatalogVoice,
