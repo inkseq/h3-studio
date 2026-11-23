@@ -73,6 +73,7 @@ import {
   trimTrack,
 } from './film-audio-model.js';
 import FilmAudioLane, { timeScale } from './FilmAudioLane.jsx';
+import FilmVoiceOver from './FilmVoiceOver.jsx';
 import TrimBar from './TrimBar.jsx';
 import { cloudController } from './cloud-controller.js';
 import './film-editor.css';
@@ -398,6 +399,8 @@ export default function FilmEditor({
   initialTrim = null,
   onClose,
   onUploadAudio,
+  speech = null,
+  cast = [],
 }) {
   const { t } = useI18n();
   const s = useSyncExternalStore(store.subscribe, store.getState, store.getState),
@@ -427,7 +430,8 @@ export default function FilmEditor({
     [selectedCue, setSelectedCue] = useState(null),
     [rate, setRate] = useState(1),
     [help, setHelp] = useState(false),
-    [announce, setAnnounce] = useState('');
+    [announce, setAnnounce] = useState(''),
+    [voiceOver, setVoiceOver] = useState(false);
   const root = useRef(null),
     player = useRef(null),
     scroller = useRef(null),
@@ -771,6 +775,12 @@ export default function FilmEditor({
     } catch (e) {
       setError(e?.message || t('editor.saveFailed'));
     }
+  };
+  // A voice-over is a new sound file on the story; it goes on the lane at the playhead.
+  const placeVoiceOver = async (id) => {
+    const asset = store.getState().project.entities.find((e) => e.id === id);
+    if (asset?.type !== 'audio') throw Error('editor.audioMissing');
+    await addAudio(asset, null);
   };
   const selectedSource =
     selected?.playable && sources[selected.asset.id] ? sources[selected.asset.id] : null;
@@ -1162,6 +1172,7 @@ export default function FilmEditor({
             onSelect={setSelectedAudio}
             onAdd={(asset, options) => addAudio(asset, null, options)}
             onUpload={uploadAudio}
+            onVoiceOver={speech ? () => setVoiceOver(true) : undefined}
             onSet={(id, patch) => edit((p) => setTrack(p, chapterId, id, patch))}
             fadeMax={fadeMax}
             onFade={(id, side, value) =>
@@ -1215,6 +1226,14 @@ export default function FilmEditor({
         {announce}
       </p>
       {help && <FilmKeysHelp onClose={() => setHelp(false)} />}
+      {voiceOver && speech && (
+        <FilmVoiceOver
+          speech={speech}
+          cast={cast}
+          onMade={placeVoiceOver}
+          onClose={() => setVoiceOver(false)}
+        />
+      )}
     </section>
   );
 }

@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { Button } from './ui/Button.jsx';
 import { Menu, MenuCheckboxItem, MenuItem, MenuSeparator } from './ui/Menu.jsx';
-import { Music, Plus, Trash2, Upload, Volume2, VolumeX } from 'lucide-react';
+import { Mic, Music, Plus, Trash2, Upload, Volume2, VolumeX } from 'lucide-react';
 import { useI18n } from './i18n/I18nProvider.jsx';
 import { peaksPath, usePeaks } from './audio-peaks.js';
 
@@ -172,6 +172,7 @@ export default function FilmAudioLane({
   onFade,
   sources = {},
   onDropFiles,
+  onVoiceOver,
 }) {
   const { t } = useI18n();
   const [wholeFilm, setWholeFilm] = useState(false),
@@ -254,6 +255,11 @@ export default function FilmAudioLane({
           <MenuItem icon={Upload} onSelect={() => file.current?.click()}>
             {t('editor.uploadAudio')}
           </MenuItem>
+          {onVoiceOver && (
+            <MenuItem icon={Mic} onSelect={onVoiceOver}>
+              {t('editor.voiceOver')}
+            </MenuItem>
+          )}
           {audioAssets.map((asset) => (
             <MenuItem key={asset.id} icon={Music} onSelect={() => onAdd(asset, { wholeFilm })}>
               {asset.title}

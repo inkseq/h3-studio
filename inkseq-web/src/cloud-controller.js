@@ -1945,6 +1945,18 @@ export function createCloudController({
       emit({ remoteUpdate: { id: record.id, version: record.version } });
     return clip;
   }
+  // What a line will use, from the server's own rule (2 credits per started 100 characters);
+  // nothing is made or charged.
+  async function quoteSpeech(body) {
+    requireCloud();
+    const ctx = context();
+    const value = await api.request(
+      `/v1/projects/${encodeURIComponent(ctx.projectId)}/speech/quote`,
+      { method: 'POST', body, timeoutMs: 15000 },
+    );
+    guard(ctx);
+    return value;
+  }
   // A character's voice from words (h3-studio#1124): three previews, nothing attached yet.
   async function designVoice(body) {
     requireCloud();
@@ -2270,6 +2282,7 @@ export function createCloudController({
     drawShotPicture: (shotId, requestId, language) => drawShotPicture(shotId, requestId, language),
     readVoices: () => readVoices(),
     speakLine: (body) => speakLine(body),
+    quoteSpeech: (body) => quoteSpeech(body),
     designVoice: (body) => designVoice(body),
     keepVoiceDesign: (body) => keepVoiceDesign(body),
     // Takes its turn with saves, so autosave never sends a version this call is changing. A
