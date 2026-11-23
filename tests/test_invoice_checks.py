@@ -592,6 +592,55 @@ class InvoiceInspectionTests(LedgerCase):
             )
         self.assertEqual(self.receipts(ident), moved)
 
+    def test_closing_receipt_is_not_moved_past_a_newer_or_changed_neighbour(self):
+        from studio_platform.invoice_checks import _extend_run, _recent
+
+        ident = self.instance()
+        client = self.amount_client([".123"])
+        for _ in range(2):
+            inspect_pending_invoices(self.repo, self.scope.tenant_id, client)
+            self.now += INTERVAL
+        with self.repo.engine.connect() as conn:
+            seen = _recent(conn, [ident], depth=2)[ident]
+        facts = dict(seen[0]["facts"])
+        # A racing pass appended a different result after our read.
+        with self.repo.transaction() as conn:
+            conn.execute(
+                insert(scaler_receipts).values(
+                    id=str(uuid.uuid4()),
+                    intent_id=ident,
+                    operation=OPERATION,
+                    observed_at=seen[0]["observed_at"] + 1,
+                    facts={**facts, "reported_cost_microusd": 1},
+                )
+            )
+        before = self.receipts(ident)
+        with self.repo.transaction() as conn:
+            self.assertFalse(_extend_run(conn, seen, facts, self.now))
+        self.assertEqual(self.receipts(ident), before)
+        # The receipt before the closing one changed after our read.
+        with self.repo.transaction() as conn:
+            conn.execute(
+                delete(scaler_receipts).where(
+                    scaler_receipts.c.observed_at == seen[0]["observed_at"] + 1
+                )
+            )
+            conn.execute(
+                update(scaler_receipts)
+                .where(scaler_receipts.c.id == seen[1]["id"])
+                .values(observed_at=seen[1]["observed_at"] - 1)
+            )
+        before = self.receipts(ident)
+        with self.repo.transaction() as conn:
+            self.assertFalse(_extend_run(conn, seen, facts, self.now))
+        self.assertEqual(self.receipts(ident), before)
+        # Unchanged neighbours: the closing receipt moves.
+        with self.repo.engine.connect() as conn:
+            fresh = _recent(conn, [ident], depth=2)[ident]
+        with self.repo.transaction() as conn:
+            self.assertTrue(_extend_run(conn, fresh, facts, self.now))
+        self.assertEqual(self.receipts(ident)[-1]["observed_at"], self.now)
+
     def test_existing_active_tick_checks_once_per_interval_without_new_demand_loop(
         self,
     ):

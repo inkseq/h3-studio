@@ -198,7 +198,8 @@ def _recent(connection, idents, depth=1):
 
     One ranked read per 500 subjects on the (intent_id, operation) lookup index
     replaces a sorted per-subject query; change-only writes keep each subject's
-    rows few, so the rank scan stays small (#1300).
+    rows few, so the rank scan stays small (#1300). Ranking uses only the narrow
+    columns; facts are joined back for the selected rows.
     """
     found = {}
     idents = list(dict.fromkeys(idents))
@@ -215,7 +216,7 @@ def _recent(connection, idents, depth=1):
             .label("receipt_rank")
         )
         ranked = (
-            select(scaler_receipts, rank)
+            select(scaler_receipts.c.id, rank)
             .where(
                 scaler_receipts.c.intent_id.in_(idents[offset : offset + 500]),
                 scaler_receipts.c.operation == OPERATION,
@@ -223,9 +224,10 @@ def _recent(connection, idents, depth=1):
             .subquery()
         )
         rows = connection.execute(
-            select(*(ranked.c[c.name] for c in scaler_receipts.c))
+            select(scaler_receipts)
+            .join(ranked, ranked.c.id == scaler_receipts.c.id)
             .where(ranked.c.receipt_rank <= depth)
-            .order_by(ranked.c.intent_id, ranked.c.receipt_rank)
+            .order_by(scaler_receipts.c.intent_id, ranked.c.receipt_rank)
         ).mappings()
         for row in rows:
             found.setdefault(row["intent_id"], []).append(row)
@@ -247,14 +249,45 @@ def _extend_run(connection, recent, facts, now):
     """Move an existing closing receipt forward instead of adding a row.
 
     Only when the two newest receipts already hold this result: the run keeps
-    its first receipt untouched and exactly one closing receipt. The guarded
-    UPDATE matches nothing if a concurrent pass moved it first.
+    its first receipt untouched and exactly one closing receipt. The UPDATE
+    re-checks, in the same statement, that the closing receipt is unchanged,
+    the receipt before it is unchanged and nothing newer exists, so a pass that
+    raced another one moves nothing and adds nothing.
     """
     key = result_key(facts)
     if len(recent) < 2 or key is None:
         return None
     if result_key(recent[0]["facts"]) != key or result_key(recent[1]["facts"]) != key:
         return None
+    other = scaler_receipts.alias("other_receipt")
+    subject = and_(
+        other.c.intent_id == recent[0]["intent_id"],
+        other.c.operation == OPERATION,
+    )
+    previous = (
+        select(other.c.id)
+        .where(
+            subject,
+            other.c.id == recent[1]["id"],
+            other.c.observed_at == recent[1]["observed_at"],
+        )
+        .exists()
+    )
+    newer = (
+        select(other.c.id)
+        .where(
+            subject,
+            other.c.id != recent[0]["id"],
+            or_(
+                other.c.observed_at > recent[0]["observed_at"],
+                and_(
+                    other.c.observed_at == recent[0]["observed_at"],
+                    other.c.id > recent[0]["id"],
+                ),
+            ),
+        )
+        .exists()
+    )
     return (
         connection.execute(
             update(scaler_receipts)
@@ -262,6 +295,8 @@ def _extend_run(connection, recent, facts, now):
                 scaler_receipts.c.id == recent[0]["id"],
                 scaler_receipts.c.operation == OPERATION,
                 scaler_receipts.c.observed_at == recent[0]["observed_at"],
+                previous,
+                ~newer,
             )
             .values(observed_at=now, facts=facts)
         ).rowcount

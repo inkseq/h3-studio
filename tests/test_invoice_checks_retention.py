@@ -1,4 +1,4 @@
-"""The one-off charge receipt pruning keeps every distinct inspection state."""
+"""The one-off charge receipt pruning keeps every distinct inspection result."""
 
 import contextlib
 import io
@@ -6,14 +6,15 @@ import itertools
 import json
 import os
 import random
+import unittest
 import uuid
 from unittest.mock import patch
 
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, text, update
 
 from studio_platform import invoice_checks_retention as retention
-from studio_platform.invoice_checks import INTERVAL, OPERATION
-from studio_platform.repository import scaler_receipts
+from studio_platform.invoice_checks import INTERVAL, OPERATION, PROVENANCE
+from studio_platform.repository import instance_intents, scaler_receipts
 from test_platform_repository import LedgerCase
 
 
@@ -30,7 +31,7 @@ def facts(state, *, window_end=None):
         "reported_cost_microusd": {"cost-a": 123_000, "cost-b": 456_000}.get(state),
         "complete": complete,
         "final_cost_confirmed": False,
-        "statement_sha256": ("a" * 64) if complete else None,
+        "statement_sha256": format(window_end, "064x") if complete else None,
         "window_start": 100 if complete else None,
         "window_end": window_end if complete else None,
     }
@@ -44,6 +45,37 @@ TRICKY = (
     {"complete": "1"},
     {"complete": None},
 )
+# Non-object facts never join a run.
+OPAQUE = ("text", [1, 2], 7)
+
+
+def reference_key(row):
+    """Independent of the module: result = facts without the three fields."""
+    value = row["facts"]
+    if not isinstance(value, dict):
+        return ("opaque", row["id"])
+    kept = {k: v for k, v in value.items() if k not in PROVENANCE}
+    return ("result", json.dumps(kept, sort_keys=True))
+
+
+def ordered(rows):
+    return sorted(rows, key=lambda r: (r["observed_at"], r["id"]))
+
+
+def reference_runs(rows):
+    """[(result, first row, last row)] by itertools.groupby."""
+    found = []
+    for key, group in itertools.groupby(ordered(rows), key=reference_key):
+        group = list(group)
+        found.append((key, group[0], group[-1]))
+    return found
+
+
+def run_view(rows):
+    return [
+        (key, first["id"], first["facts"], last["id"], last["facts"])
+        for key, first, last in reference_runs(rows)
+    ]
 
 
 class RetentionTests(LedgerCase):
@@ -52,12 +84,18 @@ class RetentionTests(LedgerCase):
         self.repo.configure_pool(
             "retention-test", max_instances=50, max_physical_gpus=50
         )
+        self.postgres = self.repo.engine.dialect.name == "postgresql"
+        if self.postgres:
+            # The adopted 008 lookup index; `--apply` refuses without it.
+            with self.repo.transaction() as conn:
+                conn.execute(
+                    text(
+                        "CREATE INDEX ix_scaler_intent_operation "
+                        "ON platform_scaler_receipts (intent_id, operation)"
+                    )
+                )
 
     def intent(self):
-        from sqlalchemy import update
-
-        from studio_platform.repository import instance_intents
-
         ident = self.repo.reserve_instance_intent(
             self.scope,
             "retention-test",
@@ -99,36 +137,35 @@ class RetentionTests(LedgerCase):
                 for r in conn.execute(select(scaler_receipts)).mappings()
             }
 
-    @staticmethod
-    def expected_survivors(rows):
-        """Independent reference: first and last of each groupby run."""
-        ordered = sorted(rows, key=lambda r: (r["observed_at"], r["id"]))
-        keep = set()
-        for _, group in itertools.groupby(
-            ordered, key=lambda r: json.dumps(r["facts"], sort_keys=True)
-        ):
-            group = list(group)
-            keep.update((group[0]["id"], group[-1]["id"]))
-        return keep
+    def history(self, rng):
+        values, times = [], []
+        for step in range(rng.randrange(0, 60)):
+            pick = rng.random()
+            last = values[-1] if values else None
+            if pick < 0.4 and last is not None:
+                values.append(json.loads(json.dumps(last)))
+            elif pick < 0.7 and isinstance(last, dict) and last.get("window_end"):
+                # Same result, new statement provenance: the common case.
+                cost = last["reported_cost_microusd"]
+                state = "cost-a" if cost == 123_000 else "cost-b"
+                values.append(facts(state, window_end=1000 + step))
+            elif pick < 0.78:
+                values.append(dict(rng.choice(TRICKY)))
+            elif pick < 0.82:
+                values.append(rng.choice(OPAQUE))
+            else:
+                state = rng.choice(["cost-a", "cost-b", "missing"])
+                values.append(facts(state, window_end=1000 + step))
+            # Ties in observed_at fall back to id order.
+            times.append(1000.0 + (step // rng.choice([1, 2])) * INTERVAL)
+        return values, times
 
-    def test_random_histories_lose_no_state_and_rerun_is_a_no_op(self):
+    def test_random_histories_keep_every_result_with_first_and_last_receipt(self):
         rng = random.Random(1098)
         subjects, other = {}, []
         for _ in range(12):
             intent = self.intent()
-            values, times = [], []
-            for step in range(rng.randrange(0, 60)):
-                pick = rng.random()
-                if pick < 0.7 and values:
-                    values.append(json.loads(json.dumps(values[-1])))
-                elif pick < 0.8:
-                    values.append(dict(rng.choice(TRICKY)))
-                else:
-                    state = rng.choice(["cost-a", "cost-b", "missing"])
-                    end = rng.choice([500, 600])
-                    values.append(facts(state, window_end=end))
-                # Ties in observed_at fall back to id order.
-                times.append(1000.0 + (step // rng.choice([1, 2])) * INTERVAL)
+            values, times = self.history(rng)
             subjects[intent] = self.write(intent, values, times=times)
             # Other receipt kinds for the same subject are never touched.
             other += self.write(intent, values[:3], operation="reconcile")
@@ -136,19 +173,24 @@ class RetentionTests(LedgerCase):
 
         dry = retention.prune(self.repo)
         self.assertEqual(self.table(), original)
-        survivors = set().union(
-            *(self.expected_survivors(rows) for rows in subjects.values())
-        )
+        survivors = {
+            row["id"]
+            for rows in subjects.values()
+            for _, first, last in reference_runs(rows)
+            for row in (first, last)
+        }
         receipts = sum(len(rows) for rows in subjects.values())
         self.assertEqual(dry["rows"], receipts)
         self.assertEqual(dry["duplicate_rows"], receipts - len(survivors))
         self.assertEqual(dry["deleted"], 0)
-        self.assertGreater(dry["duplicate_rows"], 0)
+        self.assertGreater(dry["provenance_only_rows"], 0)
+        self.assertGreater(dry["duplicate_rows"], dry["provenance_only_rows"])
 
         applied = retention.prune(self.repo, apply=True, batch=7)
+        self.assertEqual(applied["state"], "complete")
         self.assertEqual(applied["deleted"], dry["duplicate_rows"])
         after = self.table()
-        # Survivors are byte-for-byte the original rows; only duplicates went.
+        # Survivors are byte-for-byte the original rows; only repeats went.
         for ident, row in after.items():
             self.assertEqual(row, original[ident])
         self.assertEqual(
@@ -156,49 +198,48 @@ class RetentionTests(LedgerCase):
         )
         self.assertTrue({r["id"] for r in other} <= set(after))
         for intent, rows in subjects.items():
-            kept = sorted(
-                (
-                    r
-                    for r in after.values()
-                    if r["intent_id"] == intent and r["operation"] == OPERATION
-                ),
-                key=lambda r: (r["observed_at"], r["id"]),
+            kept = ordered(
+                r
+                for r in after.values()
+                if r["intent_id"] == intent and r["operation"] == OPERATION
             )
-            ordered = sorted(rows, key=lambda r: (r["observed_at"], r["id"]))
-            # Same state sequence, first and last receipt of every run.
-            self.assertEqual(retention.signature(kept), retention.signature(ordered))
-            self.assertEqual(
-                {json.dumps(r["facts"], sort_keys=True) for r in kept},
-                {json.dumps(r["facts"], sort_keys=True) for r in rows},
-            )
+            # Same results in the same order, each with its own first and last
+            # receipt (own observed_at and provenance).
+            self.assertEqual(run_view(kept), run_view(rows))
             if rows:
-                self.assertEqual(kept[-1]["id"], ordered[-1]["id"])
-                self.assertEqual(kept[0]["id"], ordered[0]["id"])
+                newest = ordered(rows)[-1]["id"]
+                self.assertEqual(kept[-1], original[newest])
+                self.assertEqual(kept[0]["id"], ordered(rows)[0]["id"])
 
         again = retention.prune(self.repo, apply=True)
         self.assertEqual((again["duplicate_rows"], again["deleted"]), (0, 0))
         self.assertEqual(self.table(), after)
 
-    def test_json_distinct_values_never_merge(self):
+    def test_json_distinct_values_and_non_objects_never_merge(self):
         intent = self.intent()
-        values = [dict(v) for v in TRICKY for _ in range(3)]
+        values = [dict(v) for v in TRICKY for _ in range(3)] + list(OPAQUE) * 2
         self.write(intent, values)
         result = retention.prune(self.repo, apply=True)
-        self.assertEqual(result["states"], len(TRICKY))
+        self.assertEqual(result["states"], len(TRICKY) + 2 * len(OPAQUE))
         self.assertEqual(result["deleted"], len(TRICKY))
+        self.assertEqual(result["provenance_only_rows"], 0)
         kept = [r["facts"] for r in self.table().values()]
-        self.assertEqual(len(kept), 2 * len(TRICKY))
-        for value in TRICKY:
+        self.assertEqual(len(kept), 2 * len(TRICKY) + 2 * len(OPAQUE))
+        for value in TRICKY + OPAQUE:
             self.assertEqual(sum(json.dumps(k) == json.dumps(value) for k in kept), 2)
 
-    def test_statement_provenance_is_reported_but_never_deleted(self):
+    def test_same_result_with_new_provenance_keeps_first_and_last_read(self):
         intent = self.intent()
-        values = [facts("cost-a", window_end=500 + i) for i in range(10)]
-        self.write(intent, values)
+        rows = self.write(
+            intent, [facts("cost-a", window_end=500 + i) for i in range(10)]
+        )
         result = retention.prune(self.repo, apply=True)
-        self.assertEqual(result["duplicate_rows"], 0)
+        self.assertEqual(result["duplicate_rows"], 8)
         self.assertEqual(result["provenance_only_rows"], 8)
-        self.assertEqual(len(self.table()), 10)
+        self.assertEqual(result["deleted"], 8)
+        kept = ordered(self.table().values())
+        self.assertEqual([r["id"] for r in kept], [rows[0]["id"], rows[-1]["id"]])
+        self.assertEqual([r["facts"]["window_end"] for r in kept], [500, 509])
 
     def test_a_deletion_that_would_lose_a_run_rolls_back(self):
         intent = self.intent()
@@ -214,28 +255,118 @@ class RetentionTests(LedgerCase):
         self.assertEqual(str(raised.exception), "charge_receipt_retention_not_lossless")
         self.assertEqual(self.table(), original)
 
+    def test_receipt_appended_during_pruning_is_neither_checked_nor_lost(self):
+        intent = self.intent()
+        self.write(intent, [facts("missing")] * 6)
+        read = retention._rows
+        appended = dict(
+            id=str(uuid.uuid4()),
+            intent_id=intent,
+            operation=OPERATION,
+            observed_at=1_000_000.0,
+            facts=facts("cost-b", window_end=7),
+        )
+
+        def concurrent(connection, subject, *, lock=False):
+            rows = read(connection, subject, lock=lock)
+            if lock:
+                # The controller commits a new receipt after our locked read.
+                if self.postgres:
+                    with self.repo.engine.begin() as other:
+                        other.execute(insert(scaler_receipts).values(**appended))
+                else:
+                    connection.execute(insert(scaler_receipts).values(**appended))
+            return rows
+
+        with patch.object(retention, "_rows", side_effect=concurrent):
+            result = retention.prune(self.repo, apply=True)
+        self.assertEqual((result["state"], result["deleted"]), ("complete", 4))
+        kept = ordered(self.table().values())
+        self.assertEqual(len(kept), 3)
+        self.assertEqual(kept[-1], appended)
+
+    @unittest.skipUnless(
+        os.environ.get("PLATFORM_TEST_DATABASE_URL"), "PostgreSQL locking"
+    )
+    def test_locked_subject_is_skipped_as_busy_not_as_a_loss(self):
+        busy, free = self.intent(), self.intent()
+        self.write(busy, [facts("missing")] * 5)
+        self.write(free, [facts("missing")] * 5)
+        with self.repo.engine.connect() as holder:
+            transaction = holder.begin()
+            holder.execute(
+                select(scaler_receipts.c.id)
+                .where(scaler_receipts.c.intent_id == busy)
+                .with_for_update()
+            ).all()
+            result = retention.prune(self.repo, apply=True)
+            transaction.rollback()
+        self.assertEqual(
+            (result["state"], result["reason_code"], result["subjects_busy"]),
+            ("retry", "charge_receipt_retention_subject_busy", 1),
+        )
+        self.assertEqual(result["deleted"], 3)
+        again = retention.prune(self.repo, apply=True)
+        self.assertEqual((again["state"], again["deleted"]), ("complete", 3))
+
+    @unittest.skipUnless(
+        os.environ.get("PLATFORM_TEST_DATABASE_URL"), "PostgreSQL catalog"
+    )
+    def test_apply_refuses_without_the_lookup_index(self):
+        intent = self.intent()
+        self.write(intent, [facts("missing")] * 5)
+        with self.repo.transaction() as conn:
+            conn.execute(text("DROP INDEX ix_scaler_intent_operation"))
+        original = self.table()
+        with self.assertRaises(retention.RetentionError) as raised:
+            retention.prune(self.repo, apply=True)
+        self.assertEqual(
+            str(raised.exception), "charge_receipt_retention_lookup_index_missing"
+        )
+        dry = retention.prune(self.repo)
+        self.assertEqual(
+            (dry["lookup_index_present"], dry["duplicate_rows"]), (False, 3)
+        )
+        self.assertEqual(self.table(), original)
+        # Any plain B-tree on the same columns is the adopted shape.
+        with self.repo.transaction() as conn:
+            conn.execute(
+                text(
+                    "CREATE INDEX receipts_by_subject "
+                    "ON platform_scaler_receipts (intent_id, operation)"
+                )
+            )
+        self.assertEqual(retention.prune(self.repo, apply=True)["deleted"], 3)
+
     def test_cli_is_dry_run_by_default_and_prints_only_closed_fields(self):
         intent = self.intent()
         self.write(intent, [facts("missing")] * 5)
         original = self.table()
-        out = io.StringIO()
-        with (
-            patch.dict(os.environ, {"SIXNINE_DATABASE_URL": self.url}),
-            contextlib.redirect_stdout(out),
-        ):
-            self.assertEqual(retention.main([]), 0)
-        report = json.loads(out.getvalue())
-        self.assertEqual(report["mode"], "dry_run")
-        self.assertEqual(report["duplicate_rows"], 3)
+
+        def cli(*argv):
+            out = io.StringIO()
+            with (
+                patch.dict(os.environ, {"SIXNINE_DATABASE_URL": self.url}),
+                contextlib.redirect_stdout(out),
+            ):
+                code = retention.main(list(argv))
+            self.assertNotIn(intent, out.getvalue())
+            return code, json.loads(out.getvalue())
+
+        code, report = cli()
+        self.assertEqual(
+            (code, report["mode"], report["duplicate_rows"]), (0, "dry_run", 3)
+        )
         self.assertEqual(self.table(), original)
-        self.assertNotIn(intent, out.getvalue())
         self.assertEqual(
             set(report),
             {
                 "state",
                 "operation",
                 "mode",
+                "lookup_index_present",
                 "subjects",
+                "subjects_busy",
                 "rows",
                 "states",
                 "duplicate_rows",
@@ -244,27 +375,23 @@ class RetentionTests(LedgerCase):
                 "deleted",
             },
         )
-        out = io.StringIO()
-        with (
-            patch.dict(os.environ, {"SIXNINE_DATABASE_URL": self.url}),
-            contextlib.redirect_stdout(out),
-        ):
-            self.assertEqual(retention.main(["--apply", "--batch", "1"]), 0)
-        self.assertEqual(json.loads(out.getvalue())["deleted"], 3)
+        code, report = cli("--apply", "--batch", "1")
+        self.assertEqual((code, report["deleted"]), (0, 3))
         self.assertEqual(len(self.table()), 2)
-        out = io.StringIO()
-        with (
-            patch.dict(os.environ, {"SIXNINE_DATABASE_URL": self.url}),
-            contextlib.redirect_stdout(out),
-        ):
-            self.assertEqual(retention.main(["--batch", "0"]), 1)
         self.assertEqual(
-            json.loads(out.getvalue()),
-            {
-                "state": "refused",
-                "reason_code": "charge_receipt_retention_batch_invalid",
-            },
+            cli("--batch", "0"),
+            (
+                1,
+                {
+                    "state": "refused",
+                    "reason_code": "charge_receipt_retention_batch_invalid",
+                },
+            ),
         )
+        self.write(intent, [facts("missing")] * 3, times=[9e6, 9e6 + 1, 9e6 + 2])
+        with patch.object(retention, "_prune_subject", return_value=None):
+            code, report = cli("--apply")
+        self.assertEqual((code, report["state"]), (75, "retry"))
 
     def test_writer_output_is_already_pruned(self):
         """Change-only writes leave nothing for the one-off command."""
@@ -354,6 +481,6 @@ class RetentionTests(LedgerCase):
             self.now += INTERVAL
         self.assertEqual(len(self.table()), 6)
         result = retention.prune(self.repo, apply=True)
-        self.assertEqual(result["states"], 6)  # provenance differs per pass
+        self.assertEqual(result["states"], 3)  # .1, .2, .1: two rows each
         self.assertEqual(result["deleted"], 0)
         self.assertEqual(result["provenance_only_rows"], 0)
