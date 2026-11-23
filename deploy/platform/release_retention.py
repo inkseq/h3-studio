@@ -165,7 +165,11 @@ class Verified:
                     for key, ids in images.items()), 'retention_verified_memo_invalid')
             self.files, self.images = files, images
         except Exception:
-            pass  # Verify everything again; save() replaces it only if protected.
+            # Verify everything again. An unprotected memo (writable by others,
+            # a link or a directory) is kept as evidence and never replaced
+            # automatically, so say so with a fixed code on stderr; stdout
+            # carries the receipt.
+            print('retention_verified_memo_ignored', file=sys.stderr, flush=True)
 
     def checksum(self, path):
         info = path.lstat()

@@ -123,6 +123,108 @@ class RunnerTests(unittest.TestCase):
             runner.deploy(COMMIT, api=api, sleep=lambda _: None)
         self.assertEqual(api.send_command.call_count, 1)
 
+    BUSY_BEFORE_CHANGE = {
+        'Status': 'Failed',
+        'StandardErrorContent': 'environment_release_lock_busy_before_change; '
+        'preserve and inspect the original candidate/command\n',
+    }
+
+    def staged_receipt(self):
+        return {
+            'Status': 'Success',
+            'DocumentName': 'Inkseq-DeployStagingRelease',
+            'DocumentVersion': '1',
+            'StandardOutputContent': json.dumps(
+                {
+                    'state': 'staging_release_healthy',
+                    'commit': COMMIT,
+                    'candidate_sha256': 'c' * 64,
+                }
+            ),
+        }
+
+    def test_resubmission_after_retention_gets_a_fresh_polling_window(self):
+        now = [0.0]
+        busy_until, host_runs = 780.0, 1800.0  # Retention 13 min, deploy 30 min.
+
+        def invocation(**kwargs):
+            if kwargs['CommandId'] == COMMAND:
+                return (
+                    self.BUSY_BEFORE_CHANGE
+                    if now[0] >= busy_until
+                    else {'Status': 'InProgress'}
+                )
+            started = invocation.second
+            return (
+                self.staged_receipt()
+                if now[0] >= started + host_runs
+                else {'Status': 'InProgress'}
+            )
+
+        second = 'b1234567-1234-1234-1234-123456789abc'
+
+        def send_command(**kwargs):
+            if api.send_command.call_count == 1:
+                return {'Command': {'CommandId': COMMAND}}
+            invocation.second = now[0]
+            return {'Command': {'CommandId': second}}
+
+        api = mock.Mock()
+        api.send_command.side_effect = send_command
+        api.get_command_invocation.side_effect = invocation
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = runner.deploy(
+                COMMIT, target='staging', api=api, clock=lambda: now[0], sleep=sleep
+            )
+        self.assertEqual(result['command_id'], second)
+        self.assertEqual(api.send_command.call_count, 2)
+        # Longer than one 1900 s window from the first submission.
+        self.assertGreater(now[0], 1900)
+
+    def test_queueing_stops_at_the_cap_and_says_nothing_changed(self):
+        now = [0.0]
+        api = self.api(None)
+        api.get_command_invocation.side_effect = lambda **_: self.BUSY_BEFORE_CHANGE
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(
+                RuntimeError, 'refused before any host change; rerun the same commit'
+            ),
+        ):
+            runner.deploy(
+                COMMIT, target='staging', api=api, clock=lambda: now[0], sleep=sleep
+            )
+        # Every resubmission still had a full polling window inside the cap.
+        self.assertLessEqual(now[0] + 1900, 1900 + runner.LOCK_QUEUE_SECONDS)
+        self.assertEqual(
+            api.send_command.call_count,
+            1 + runner.LOCK_QUEUE_SECONDS // runner.LOCK_RETRY_SECONDS,
+        )
+        # Production never resubmits, and reports the same before-change refusal.
+        api = self.api([self.BUSY_BEFORE_CHANGE])
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, 'refused before any host change'),
+        ):
+            runner.deploy(COMMIT, promote=True, api=api, sleep=lambda _: None)
+        self.assertEqual(api.send_command.call_count, 1)
+
+    def test_staging_job_timeout_covers_queueing_and_polling(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        job = workflow.split('\n  deploy-staging-aws:\n', 1)[1].split(
+            '\n  journeys-staging:', 1
+        )[0]
+        minutes = int(job.split('timeout-minutes: ', 1)[1].split('\n', 1)[0])
+        self.assertGreater(minutes * 60, runner.LOCK_QUEUE_SECONDS + 1900 + 120)
+
     def test_legacy_lock_busy_after_a_change_is_not_resubmitted(self):
         # Older helpers used this code after the containers had switched (#1302).
         legacy = {

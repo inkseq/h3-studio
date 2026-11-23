@@ -24,6 +24,10 @@ LOCK_BUSY = 'environment_release_lock_busy_before_change'
 # (#1302); it proves nothing about the host, so it is never retried blindly.
 LEGACY_LOCK_BUSY = 'environment_release_lock_busy'
 LOCK_RETRY_SECONDS = 60
+# Total time a staging deploy may spend queued behind release.lock. A daily
+# retention run holds it 12-13 minutes; keep the CI job timeout above
+# LOCK_QUEUE_SECONDS plus the polling timeout.
+LOCK_QUEUE_SECONDS = 1200
 IDENTIFIER = re.compile(r'[A-Za-z][A-Za-z0-9_.]{0,79}\Z')
 
 
@@ -85,6 +89,9 @@ def deploy(commit, *, resume_command=None, frontend=False, target='production', 
     command_id = resume_command or submit()
     print(json.dumps({'state': 'deployment_command_pending', 'commit': commit, 'command_id': command_id}), flush=True)
     deadline = clock()+timeout
+    # Each before-change resubmission gets a fresh polling window, as long as
+    # that whole window still ends within the queueing cap.
+    queue_end = deadline+LOCK_QUEUE_SECONDS
     while clock() < deadline:
         try:
             invocation = api.get_command_invocation(CommandId=command_id, InstanceId=instance,
@@ -114,7 +121,7 @@ def deploy(commit, *, resume_command=None, frontend=False, target='production', 
             return result
         if status in {'Cancelled', 'TimedOut', 'Failed', 'Cancelling'}:
             code = host_code(invocation) if status == 'Failed' else status.lower()
-            if code == LOCK_BUSY and target == 'staging' and clock()+LOCK_RETRY_SECONDS < deadline:
+            if code == LOCK_BUSY and target == 'staging' and clock()+LOCK_RETRY_SECONDS+timeout <= queue_end:
                 # The reviewed helper refused before any change: another release
                 # or the daily retention holds release.lock. Queue behind it.
                 print(json.dumps({'state': 'release_lock_busy_waiting', 'commit': commit}), flush=True)
@@ -122,7 +129,13 @@ def deploy(commit, *, resume_command=None, frontend=False, target='production', 
                 command_id = submit()
                 print(json.dumps({'state': 'deployment_command_pending', 'commit': commit,
                                   'command_id': command_id}), flush=True)
+                deadline = clock()+timeout
                 continue
+            if code == LOCK_BUSY:
+                # Production/promotion never resubmit on their own, and staging
+                # stops after the queueing cap; nothing on the host changed.
+                raise RuntimeError(f'Deployment did not complete ({code}); refused before any host change; '
+                    'rerun the same commit once release.lock is free')
             if code == LEGACY_LOCK_BUSY:
                 # An older helper reports this after the host may already have
                 # switched; it is not "nothing happened", so do not resubmit.

@@ -761,18 +761,36 @@ class RetentionTests(unittest.TestCase):
     @unittest.skipUnless(os.name == 'posix', 'Linux ctime/permission contract')
     def test_unprotected_or_malformed_memo_is_ignored_and_never_trusted(self):
         memo = self.root / retention.VERIFIED
+
+        def dry_run():
+            with patch('sys.stderr', io.StringIO()) as err:
+                hashed, _ = self.counted_maintain(apply=False)
+            self.assertTrue(set(self.kept_archives()) <= set(hashed))
+            return err.getvalue()
+
         with patch.object(retention, 'SETTLE_NS', -(10**19)):
+            self.assertEqual(dry_run(), '')  # No memo yet: nothing to report.
             self.counted_maintain()
             value = json.loads(memo.read_text())
             forged = {key: '0' * 64 for key in value['files']}
             memo.write_text(json.dumps({**value, 'files': forged}))
             memo.chmod(0o666)
-            hashed, _ = self.counted_maintain(apply=False)
-            self.assertTrue(set(self.kept_archives()) <= set(hashed))
+            self.assertEqual(dry_run(), 'retention_verified_memo_ignored\n')
             memo.chmod(0o644)
             memo.write_text('{"version": 1, "files": [], "images": {}}')
-            hashed, _ = self.counted_maintain(apply=False)
-            self.assertTrue(set(self.kept_archives()) <= set(hashed))
+            self.assertEqual(dry_run(), 'retention_verified_memo_ignored\n')
+            memo.unlink()
+            target = self.root / 'elsewhere.json'
+            target.write_text(json.dumps(value))
+            memo.symlink_to(target)
+            self.assertEqual(dry_run(), 'retention_verified_memo_ignored\n')
+            memo.unlink()
+            memo.mkdir()
+            self.assertEqual(dry_run(), 'retention_verified_memo_ignored\n')
+            # Kept as evidence, never replaced automatically.
+            with patch('sys.stderr', io.StringIO()):
+                self.counted_maintain()
+            self.assertTrue(memo.is_dir())
 
     @unittest.skipUnless(os.name == 'posix', 'Linux ctime/permission contract')
     def test_files_changed_just_before_the_run_are_not_remembered(self):

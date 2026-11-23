@@ -522,6 +522,73 @@ class CandidateTests(unittest.TestCase):
             frontend.assert_not_called()
             self.assertFalse((root / 'environment-release-intent.json').exists())
 
+    @unittest.skipUnless(os.name == 'posix', 'Linux flock contract')
+    def test_real_deployer_bodies_never_take_the_lock_the_caller_holds(self):
+        import fcntl
+        import threading
+
+        platform, frontend = host.deploy_approved, host.deploy_frontend
+        for migration in (False, True):
+            with (
+                self.subTest(migration=migration),
+                tempfile.TemporaryDirectory() as name,
+            ):
+                root = Path(name)
+                (root / 'release-state.json').write_text(
+                    json.dumps({'current': 'b' * 40, 'pending': None})
+                )
+                helper = Mock()
+                leaves = Mock()
+                outcome = []
+
+                def body():
+                    try:
+                        platform.deploy_locked(COMMIT, root=root)
+                        frontend.deploy_locked(COMMIT, root=root, api='api')
+                        outcome.append('done')
+                    except BaseException as error:  # Reported below, not swallowed.
+                        outcome.append(error)
+
+                with (
+                    # Only leaf host I/O is faked; both real bodies run.
+                    patch.object(host.release, 'check_host', leaves.check_host),
+                    patch.object(host.release, 'regular'),
+                    patch.object(
+                        host.release,
+                        'migration_deployment_enabled',
+                        return_value=migration,
+                    ),
+                    patch.object(host.release, 'gpu_deployment_context', leaves.gpu),
+                    patch.object(host.release, 'migration_helper', return_value=helper),
+                    patch.object(platform.fetch_release_s3, 'fetch', leaves.fetch),
+                    patch.object(host.release, 'apply_locked', leaves.apply),
+                    patch.object(
+                        host.release, 'post_release_retention', leaves.retention
+                    ),
+                    patch.object(host.frontend_release, 'protected_directory'),
+                    patch.object(frontend, 'fetch', leaves.frontend_fetch),
+                    (root / 'release.lock').open('a') as held,
+                ):
+                    # What environment_release.run does before calling them.
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    worker = threading.Thread(target=body, daemon=True)
+                    worker.start()
+                    worker.join(10)
+                    self.assertFalse(
+                        worker.is_alive(), 'deployer blocked on release.lock'
+                    )
+                self.assertEqual(outcome, ['done'])
+                leaves.fetch.assert_called_once_with(COMMIT, root=root)
+                leaves.apply.assert_called_once_with(root, COMMIT)
+                leaves.frontend_fetch.assert_called_once_with(COMMIT, root, api='api')
+                self.assertEqual(leaves.retention.call_count, 2)
+                if migration:
+                    helper.fetch.assert_called_once_with(root, COMMIT)
+                    leaves.gpu.assert_not_called()
+                else:
+                    helper.fetch.assert_not_called()
+                    leaves.gpu.assert_called_once_with(root)
+
     def test_older_installed_deployers_are_refused_before_taking_the_lock(self):
         legacy = types.SimpleNamespace(deploy=Mock())
         with tempfile.TemporaryDirectory() as name:

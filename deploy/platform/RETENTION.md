@@ -213,6 +213,8 @@ after the archive digest was proven again, so it is the same pure check on the
 same bytes. Deletion candidates never use the memo: plan,
 apply and delete still hash every byte. The memo holds only entries used by the
 last run; a missing, unprotected or malformed memo is ignored and everything is
-verified again. Dry runs read it but never write it. What it gives up is the
+verified again. An unprotected or malformed memo (writable by others, a link or
+a directory) also prints `retention_verified_memo_ignored` to stderr and stays
+in place for review; it is never replaced automatically. Dry runs read it but never write it. What it gives up is the
 daily re-read that would notice silent media corruption of a kept bundle; the
 release and rollback tools still verify every checksum before they use one.
