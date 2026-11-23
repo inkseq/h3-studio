@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Fast CI gates before every push (seconds, not minutes). The full suite runs
+# with tools/local_ci.sh before a PR is opened. Install once per checkout:
+#   git config core.hooksPath tools/git-hooks
+# Skip in an emergency with: git push --no-verify
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+base=$(git merge-base origin/main HEAD)
+ruff="uv run --quiet --no-project --with ruff==0.17.0"
+echo "pre-push: format, maintainability ratchet, change classifier"
+$ruff ruff format --check . >/dev/null || { echo "pre-push: run ruff format"; exit 1; }
+$ruff python tools/check_maintainability.py --base-ref "$base" >/dev/null \
+  || { echo "pre-push: maintainability ratchet failed"; exit 1; }
+PYTHONPATH=tests $ruff python -m unittest -q test_ci_changes test_ci_test_shards 2>/dev/null \
+  || { echo "pre-push: change classifier tests failed"; exit 1; }
+receipt=local-ci/$(git rev-parse --short=12 HEAD).json
+[ -f "$receipt" ] || echo "pre-push: note - no full local CI receipt for this commit (tools/local_ci.sh)"
