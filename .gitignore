@@ -422,6 +422,8 @@ inventory.json
 !tools/ci_changes.py
 !tools/local_ci.py
 !tools/local_ci.sh
+!tools/local_release.py
+!LOCAL-RELEASE.md
 !tools/git-hooks/
 !tools/git-hooks/pre-push
 !tools/ci_change_scope.py
