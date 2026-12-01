@@ -11,7 +11,7 @@ then sends the fixed staging SSM document (LOCAL-RELEASE.md has the steps).
 Staging only: a locally built commit is never promoted to production.
 
     python tools/local_release.py build --baseline STAGING_PLATFORM_COMMIT [--retained DIR]
-    python tools/local_release.py upload local-release/<sha12>/urls.json
+    python tools/local_release.py upload local-release/<sha12>/plan.json URLS.json
 """
 
 import argparse
@@ -32,6 +32,10 @@ import local_ci  # noqa: E402
 # A candidate names the GitHub run that built it. No run built this one.
 LOCAL_RUN_ID, LOCAL_RUN_ATTEMPT = 1, 1
 BINDING = ROOT / "deploy/dstack/native-retention.json"
+# The pre-signed URLs must be signed with these two headers (S3 parameters
+# IfNoneMatch="*" and ServerSideEncryption="AES256"), as the publication tools send them.
+UPLOAD_REGION = "ap-southeast-1"
+UPLOAD_HEADERS = {"If-None-Match": "*", "x-amz-server-side-encryption": "AES256"}
 IMAGE_CHECK = (
     "import studio_platform.postgres_dispatch, studio_platform.dstack_controller, "
     "studio_platform.dstack_factory, studio_platform.telemetry; import importlib.metadata as m; "
@@ -201,21 +205,37 @@ def build(baseline, native_source):
     return 0
 
 
-def upload(urls_file):
-    """PUT each planned file to its pre-signed URL, in plan order (the candidate goes last)."""
-    urls_file = Path(urls_file)
-    plan = json.loads((urls_file.parent / "plan.json").read_text(encoding="utf-8"))
-    urls = json.loads(urls_file.read_text(encoding="utf-8"))
+def upload(plan_file, urls_file):
+    """PUT planned files to pre-signed URLs, in plan order (so the candidate goes last).
+
+    URLs signed in one request share everything but the path and the signature:
+        {"query": "<their query string without X-Amz-Signature>",
+         "signatures": {"<object key>": "<X-Amz-Signature>", ...}}
+    Only objects that have a signature are sent, so large files can go in
+    parallel batches. Every PUT is create-only: S3 refuses an existing object.
+    """
+    plan = json.loads(Path(plan_file).read_text(encoding="utf-8"))
+    signed = json.loads(Path(urls_file).read_text(encoding="utf-8"))
+    unknown = set(signed["signatures"]) - {item["key"] for item in plan["objects"]}
+    if unknown or not signed["signatures"]:
+        raise SystemExit(f"signatures must name planned objects; not in the plan: {sorted(unknown)}")
     for item in plan["objects"]:
-        entry = urls[item["key"]]
+        signature = signed["signatures"].get(item["key"])
+        if signature is None:
+            continue
+        if not re.fullmatch(r"[0-9a-f]{64}", signature) or "X-Amz-Signature" in signed["query"]:
+            raise SystemExit(f"{item['key']}: not a bare SigV4 signature and shared query")
         if sha256(item["file"]) != item["sha256"]:
             raise SystemExit(f"{item['key']}: file changed since the plan was written")
+        url = (f"https://{item['bucket']}.s3.{UPLOAD_REGION}.amazonaws.com/{item['key']}"
+               f"?{signed['query']}&X-Amz-Signature={signature}")
         command = ["curl", "--fail", "--silent", "--show-error", "--request", "PUT", "--upload-file", item["file"]]
-        for name, value in (entry.get("headers") or {}).items():
+        for name, value in UPLOAD_HEADERS.items():
             command += ["--header", f"{name}: {value}"]
-        done = subprocess.run([*command, entry["url"]], capture_output=True, text=True)
+        done = subprocess.run([*command, url], capture_output=True, text=True)
         if done.returncode:
-            # Never echo the URL: it is a short-lived credential.
+            # Never echo the URL or curl's output: the URL is a short-lived credential.
+            # curl exit 22 is an HTTP error: 412 the object exists, 403 the URL expired.
             raise SystemExit(f"{item['key']}: upload failed (curl exit {done.returncode})")
         print(f"uploaded {item['key']} ({item['size']} bytes)", flush=True)
     return 0
@@ -227,9 +247,11 @@ def main(argv=None):
     builder = commands.add_parser("build")
     builder.add_argument("--baseline", required=True, help="platform commit staging runs now (release-state.json current)")
     builder.add_argument("--retained", help="directory holding the two bound native source objects")
-    commands.add_parser("upload").add_argument("urls")
+    uploader = commands.add_parser("upload")
+    uploader.add_argument("plan")
+    uploader.add_argument("urls")
     args = parser.parse_args(argv)
-    return build(args.baseline, args.retained) if args.command == "build" else upload(args.urls)
+    return build(args.baseline, args.retained) if args.command == "build" else upload(args.plan, args.urls)
 
 
 if __name__ == "__main__":

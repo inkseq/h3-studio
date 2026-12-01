@@ -93,33 +93,89 @@ class LocalReleaseTests(unittest.TestCase):
             )
             self.assertEqual(Path(recorder.objects[1]["file"]).read_bytes(), b"{}\n")
 
-    def test_upload_refuses_a_file_changed_after_the_plan_and_never_prints_the_url(
-        self,
+    def upload_fixture(
+        self, out, *, content=b"bytes", planned=b"bytes", signatures=None
     ):
+        artifact = out / "frontend.tar.gz"
+        artifact.write_bytes(content)
+        plan = {
+            "objects": [
+                {
+                    "bucket": "bucket",
+                    "key": "releases/x/frontend.tar.gz",
+                    "file": str(artifact),
+                    "size": len(planned),
+                    "sha256": hashlib.sha256(planned).hexdigest(),
+                },
+                {
+                    "bucket": "bucket",
+                    "key": "staging-candidates/x.json",
+                    "file": str(artifact),
+                    "size": len(planned),
+                    "sha256": hashlib.sha256(planned).hexdigest(),
+                },
+            ]
+        }
+        (out / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        signed = {
+            "query": "X-Amz-Security-Token=secret",
+            "signatures": signatures or {},
+        }
+        (out / "urls.json").write_text(json.dumps(signed), encoding="utf-8")
+        return out / "plan.json", out / "urls.json"
+
+    def test_upload_sends_only_signed_objects_create_only(self):
         with tempfile.TemporaryDirectory() as temporary:
-            out = Path(temporary)
-            artifact = out / "frontend.tar.gz"
-            artifact.write_bytes(b"new bytes")
-            plan = {
-                "objects": [
-                    {
-                        "key": "k",
-                        "file": str(artifact),
-                        "size": 3,
-                        "sha256": hashlib.sha256(b"old").hexdigest(),
-                    }
-                ]
-            }
-            (out / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
-            (out / "urls.json").write_text(
-                json.dumps({"k": {"url": "https://signed.invalid/secret"}}),
-                encoding="utf-8",
+            files = self.upload_fixture(
+                Path(temporary), signatures={"releases/x/frontend.tar.gz": "a" * 64}
             )
             with patch.object(release.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                self.assertEqual(release.upload(*files), 0)
+        (command,), _ = run.call_args
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("If-None-Match: *", command)
+        self.assertIn("x-amz-server-side-encryption: AES256", command)
+        self.assertEqual(
+            command[-1],
+            "https://bucket.s3.ap-southeast-1.amazonaws.com/releases/x/frontend.tar.gz"
+            "?X-Amz-Security-Token=secret&X-Amz-Signature=" + "a" * 64,
+        )
+
+    def test_upload_refusals_never_print_the_url(self):
+        key = "releases/x/frontend.tar.gz"
+        cases = (
+            {
+                "content": b"new bytes",
+                "signatures": {key: "a" * 64},
+            },  # changed after the plan
+            {"signatures": {"releases/other": "a" * 64}},  # not a planned object
+            {"signatures": {key: "not-a-signature"}},
+            {"signatures": {}},
+        )
+        for case in cases:
+            with tempfile.TemporaryDirectory() as temporary:
+                files = self.upload_fixture(Path(temporary), **case)
+                with patch.object(release.subprocess, "run") as run:
+                    with self.assertRaises(SystemExit) as refused:
+                        release.upload(*files)
+                run.assert_not_called()
+                self.assertNotIn("secret", str(refused.exception))
+
+    def test_a_failed_upload_reports_only_the_key_and_exit_code(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            files = self.upload_fixture(
+                Path(temporary), signatures={"staging-candidates/x.json": "b" * 64}
+            )
+            with patch.object(release.subprocess, "run") as run:
+                run.return_value.returncode = 22
+                run.return_value.stderr = "curl: (22) https://bucket/...secret"
                 with self.assertRaises(SystemExit) as refused:
-                    release.upload(out / "urls.json")
-            run.assert_not_called()
-            self.assertNotIn("signed.invalid", str(refused.exception))
+                    release.upload(*files)
+        self.assertEqual(
+            str(refused.exception),
+            "staging-candidates/x.json: upload failed (curl exit 22)",
+        )
 
 
 if __name__ == "__main__":
