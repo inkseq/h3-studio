@@ -294,8 +294,12 @@ class GoogleChatClient:
         json_mode=False,
         thinking=None,
         on_text=None,
+        deadline=None,
     ):
-        """Same result as generate(); on_text(text_so_far) is called as it arrives."""
+        """Same result as generate(); on_text(text_so_far) is called as it arrives.
+
+        `deadline` (time.monotonic()) ends a stream still writing past it (#1186).
+        """
         body = payload(model, messages, instruction, max_tokens, json_mode, thinking)
         with generation(
             "gemini-generate",
@@ -309,7 +313,7 @@ class GoogleChatClient:
             },
             metadata={"instruction": digest(instruction), "turns": len(messages)},
         ) as traced:
-            result = self._generate_stream(model, body, on_text)
+            result = self._generate_stream(model, body, on_text, deadline)
             usage = result["usage"]
             traced.update(
                 output=clip(result["text"]),
@@ -323,7 +327,7 @@ class GoogleChatClient:
             )
         return result
 
-    def _generate_stream(self, model, body, on_text):
+    def _generate_stream(self, model, body, on_text, deadline=None):
         import json
 
         started = time.monotonic()
@@ -354,6 +358,12 @@ class GoogleChatClient:
                             502,
                         )
                     for line in response.iter_lines():
+                        if deadline is not None and time.monotonic() > deadline:
+                            # The read timeout is per read; this bounds the whole answer.
+                            raise ChatError(
+                                "upstream_timeout",
+                                "Google回答超过总时限，已停止；没有自动重发。",
+                            )
                         if not line.startswith("data:"):
                             continue
                         try:
