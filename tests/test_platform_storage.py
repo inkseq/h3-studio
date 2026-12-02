@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -101,14 +102,20 @@ class FakeS3:
         if kwargs.get("IfNoneMatch") == "*" and key in self.objects:
             raise FakeClientError(412, "PreconditionFailed")
         payload = kwargs["Body"].read()
+        md5 = hashlib.md5(payload, usedforsecurity=False)
+        if "ContentMD5" in kwargs and kwargs["ContentMD5"] != base64.b64encode(
+            md5.digest()
+        ).decode("ascii"):
+            raise FakeClientError(400, "BadDigest")  # As R2 and S3: nothing kept.
+        etag = '"' + md5.hexdigest() + '"'  # A single PUT's ETag is its MD5.
         self.objects[key] = dict(
             body=payload,
             ContentLength=len(payload),
             ContentType=kwargs["ContentType"],
             Metadata=kwargs["Metadata"],
-            ETag='"fake-etag"',
+            ETag=etag,
         )
-        return {"ETag": '"fake-etag"', "VersionId": "version-1"}
+        return {"ETag": etag, "VersionId": "version-1"}
 
     def head_object(self, **kwargs):
         self.calls.append(("head", kwargs))
@@ -375,6 +382,14 @@ class CloudStorageTests(OfflineTest):
                     "owner", "asset", io.BytesIO(b"bytes"), content_type="video/mp4"
                 )
                 self.assertEqual(fake.calls[0][1]["IfNoneMatch"], "*")
+                # The store checks the body against this before keeping it (#1192).
+                self.assertEqual(
+                    fake.calls[0][1]["ContentMD5"],
+                    base64.b64encode(hashlib.md5(b"bytes").digest()).decode(),
+                )
+                self.assertEqual(
+                    info.etag, '"' + hashlib.md5(b"bytes").hexdigest() + '"'
+                )
                 self.assertEqual(store.stat(info.key).sha256, info.sha256)
                 with store.open(info.key) as stream:
                     self.assertEqual(stream.read(), b"bytes")
@@ -399,6 +414,7 @@ class CloudStorageTests(OfflineTest):
         second = store.write_new("owner", "asset", io.BytesIO(b"two"))
         self.assertNotEqual(first.key, second.key)
         self.assertNotIn("IfNoneMatch", fake.calls[0][1])
+        self.assertNotIn("ContentMD5", fake.calls[0][1])
         signed = store.presign_download(first.key)
         self.assertTrue(
             signed.reveal().startswith("https://s3.hippius.com/test-bucket/")
@@ -525,6 +541,31 @@ class CloudStorageTests(OfflineTest):
                     "before-send.s3.PutObject",
                     request=SimpleNamespace(url="https://wrong.invalid/redirect"),
                 )
+
+    def test_a_conditional_put_carries_content_md5_on_the_wire(self):
+        # #1192: the store refuses a body that differs, and the asset service
+        # relies on that instead of reading every new object back.
+        from botocore.awsrequest import AWSResponse
+
+        store = S3ObjectStore(config(), S3Credentials("fake-access", "fake-secret"))
+        sent = []
+
+        def capture(request, **kwargs):
+            sent.append({k.lower(): v for k, v in request.headers.items()})
+            raw = SimpleNamespace(stream=lambda **_: iter([b""]))
+            return AWSResponse(request.url, 200, {"ETag": '"stored"'}, raw)
+
+        store._client.meta.events.register("before-send.s3.PutObject", capture)
+        info = store.put("safe/key", io.BytesIO(b"bytes"), content_type="image/png")
+        self.assertEqual(info.etag, '"stored"')
+        headers = {
+            k: v.decode() if isinstance(v, bytes) else v for k, v in sent[0].items()
+        }
+        self.assertEqual(
+            headers["content-md5"],
+            base64.b64encode(hashlib.md5(b"bytes").digest()).decode(),
+        )
+        self.assertEqual(headers["if-none-match"], "*")
 
     def test_immutable_video_r2_signatures_are_bucket_stable_and_do_not_change_default_signers(
         self,

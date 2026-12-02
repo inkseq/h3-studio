@@ -480,6 +480,15 @@ class LocalObjectStore:
         )
 
 
+class _MD5Tee:
+    def __init__(self, target):
+        self.target, self.md5 = target, hashlib.md5(usedforsecurity=False)
+
+    def write(self, chunk):
+        self.md5.update(chunk)
+        return self.target.write(chunk)
+
+
 class _SafeBody:
     """Close remote streaming bodies and suppress signed URLs in transport errors."""
 
@@ -680,9 +689,19 @@ class S3ObjectStore:
         with tempfile.SpooledTemporaryFile(
             max_size=8 * 1024 * 1024, mode="w+b"
         ) as staged:
-            size, checksum = _copy(source, staged, limit, expected_sha256)
+            tee = _MD5Tee(staged)
+            size, checksum = _copy(source, tee, limit, expected_sha256)
             staged.seek(0)
-            extra = {"IfNoneMatch": "*"} if conditional else {}
+            # R2 and S3 refuse a body whose MD5 differs (BadDigest), and a single
+            # PUT's ETag is then the store's own MD5 of what it kept (#1192).
+            extra = (
+                {
+                    "IfNoneMatch": "*",
+                    "ContentMD5": base64.b64encode(tee.md5.digest()).decode("ascii"),
+                }
+                if conditional
+                else {}
+            )
             response = self._call(
                 "put_object",
                 key,
