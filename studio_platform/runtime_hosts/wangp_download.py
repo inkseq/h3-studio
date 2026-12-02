@@ -770,13 +770,15 @@ def fetch_files(
         # Live received bytes let the controller judge speed between files.
         while not ticking.wait(tick_seconds):
             with lock:
-                if failure is None and watch.stalled():
+                # A tick that timed out just as the final receipt was written
+                # must not overwrite it, nor any reported failure.
+                if ticking.is_set() or failure is not None:
+                    continue
+                if watch.stalled():
                     # The owner stops this child (a stuck SDK thread cannot be
                     # cancelled here) and relaunches it once.
                     failure = "model_download_stalled"
-                    progress("failed", failure)
-                elif failure is None:
-                    progress("downloading")
+                progress("failed" if failure else "downloading", failure)
 
     threading.Thread(target=ticker, daemon=True).start()
 

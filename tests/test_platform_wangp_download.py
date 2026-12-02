@@ -873,33 +873,50 @@ class DownloadTests(unittest.TestCase):
 
     def test_slow_but_moving_file_is_not_a_stall(self):
         now = [0.0]
+        readings = [0]
+        partial = self.partial_path("tiny.bin")
+        started, finished = threading.Event(), threading.Event()
 
         def slow_sdk(**kwargs):
             if kwargs["filename"] == "tiny.bin":
-                partial = self.partial_path("tiny.bin")
-                for size in range(1, 4):
-                    partial.write_bytes(b"s" * size)
-                    seen = now[0]
-                    deadline = time.monotonic() + 5
-                    while now[0] < seen + 30 and time.monotonic() < deadline:
-                        time.sleep(0.002)
+                started.set()
+                # The clock grows the partial; this thread only waits for it.
+                # The timeout is a safety net, not part of the outcome.
+                if not finished.wait(10):
+                    raise AssertionError("the fake clock never grew the partial")
                 partial.unlink()
             return self.sdk(**kwargs)
 
-        def ticking_clock():
-            now[0] += 30
+        def moving_clock():
+            # Fake time moves only while tiny.bin is in flight. Each reading is
+            # 30 s later and every second reading also finds one more byte on
+            # disk, so the watchdog sees at most 60 s without growth whatever
+            # the thread scheduling. After 240 s (twice the limit) time stops
+            # and the SDK call returns.
+            if started.is_set() and readings[0] < 8:
+                readings[0] += 1
+                now[0] += 30
+                if readings[0] % 2 == 0:
+                    partial.write_bytes(b"s" * (readings[0] // 2))
+                if readings[0] == 8:
+                    finished.set()
             return now[0]
 
         with patch.dict(os.environ, {"HF_HUB_DISABLE_XET": "1"}):
             self.run_fetch(
                 downloader=slow_sdk,
+                # One worker: the other file is never in flight while fake time
+                # moves, so it cannot look stalled either.
+                workers=1,
                 tick_seconds=0.005,
                 stall_seconds=120,
-                clock=ticking_clock,
+                clock=moving_clock,
             )
         value = json.loads(self.progress.read_text())
         self.assertEqual(value["state"], "downloaded_unverified")
         self.assertEqual(value["files_complete"], 2)
+        # tiny.bin was in flight for longer than the stall limit.
+        self.assertEqual(now[0], 240)
 
     def test_total_missing_disk_preflight_prevents_sdk_calls(self):
         sdk = Mock()
