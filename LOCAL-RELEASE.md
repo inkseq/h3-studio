@@ -50,17 +50,26 @@ region ap-southeast-1). The build machine needs WSL with Docker, Node 22 and
    `staging-candidates/<sha>.json` for a last request, after `HeadObject`
    shows every other object with the planned size: the host acts on the
    candidate.
-6. **Deploy.** `ssm:SendCommand` with document `Inkseq-DeployStagingRelease`,
+6. **Add the `sha256` metadata.** The publication tools set `sha256` user
+   metadata on every object, and host retention refuses to remove a local
+   bundle unless its objects carry it (`release_retention.remote_proof`). A
+   pre-signed PUT cannot set it here, so for each uploaded object: `CopyObject`
+   onto itself with `MetadataDirective=REPLACE`, `Metadata={"sha256": <plan sha256>}`
+   and `ServerSideEncryption=AES256`; check size, metadata, encryption and an
+   unchanged ETag; then delete the superseded version by its version ID (the
+   bucket is versioned, so the copy leaves the same bytes twice). The candidate
+   written by `PutObject` already has it.
+7. **Deploy.** `ssm:SendCommand` with document `Inkseq-DeployStagingRelease`,
    version `1`, parameter `Commit`, to the staging host. Poll
    `GetCommandInvocation` with plugin `deployStagingCommit`. Success prints
    `{"state": "staging_release_healthy", "commit": ..., "candidate_sha256": ...}`.
    A failure prints one closed code; `environment_release_lock_busy_before_change`
    means nothing changed and the same command can be sent again. These are the
    checks `tools/deploy_aws_release.py` makes.
-7. **Check the host.** `X-Sixnine-Frontend-Commit` on `https://staging.inkseq.com/`
+8. **Check the host.** `X-Sixnine-Frontend-Commit` on `https://staging.inkseq.com/`
    is the commit, `/healthz` is ok, and the controller's restart count stays
    at 0 for two minutes.
-8. **Journeys.** From a checkout of inkseq-design `main`, in `studio-app`:
+9. **Journeys.** From a checkout of inkseq-design `main`, in `studio-app`:
    `JOURNEY_BASE=https://staging.inkseq.com QA_ACCOUNTS_FILE=<h3-studio>/.local/staging-qa-accounts.json node tools/journeys.mjs`
 
 ## What differs from CI
@@ -70,6 +79,10 @@ region ap-southeast-1). The build machine needs WSL with Docker, Node 22 and
 | Who publishes | `sixnine-github-publish`, assumed by a `main` push through OIDC | the operator's own AWS session, one pre-signed URL per object |
 | Who deploys | `SixnineGitHubStagingDeploy`, same fixed document and host | the operator's own AWS session, same fixed document and host |
 | Provenance | built on a GitHub runner from `main` | built on this machine from a local commit |
-| Object metadata | `sha256` user metadata on each object | none; the host never reads it, it verifies manifests |
+| Object metadata | `sha256` user metadata set by the upload | added after the upload by a copy in place (step 6) |
 
 No IAM role, trust policy or bucket setting changes for this path.
+
+Release images older than 14 days move to S3 Glacier Instant Retrieval by a
+bucket lifecycle rule (2026-12-02). They read back at once through the same
+calls; nothing is deleted.
