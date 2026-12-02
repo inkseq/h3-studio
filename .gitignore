@@ -823,6 +823,7 @@ inventory.json
 !tests/test_settlement_recovery.py
 !docs/SETTLEMENT-RECOVERY.md
 !studio_platform/invoice_checks.py
+!studio_platform/invoice_checks_retention.py
 
 # Managed prototype view snapshot (source-manifest constrained)
 !inkseq-web/src/v2/

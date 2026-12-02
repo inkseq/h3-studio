@@ -457,6 +457,190 @@ class InvoiceInspectionTests(LedgerCase):
         )
         self.assertIsNone(self.status()['instance']['reported_cost_microusd'])
 
+    def receipts(self, ident):
+        with self.repo.engine.connect() as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    select(scaler_receipts)
+                    .where(scaler_receipts.c.intent_id == ident)
+                    .order_by(scaler_receipts.c.observed_at, scaler_receipts.c.id)
+                ).mappings()
+            ]
+
+    def amount_client(self, amounts):
+        def read(start, end):
+            amount = amounts[0]
+            if amount is None:
+                raise RuntimeError("provider unavailable")
+            return read_vast_charges(
+                lambda *_: page([charge(start=start, end=end, amount=amount)]),
+                start,
+                end,
+            )
+
+        return SimpleNamespace(vast_charges=Mock(side_effect=read))
+
+    def test_unchanged_result_moves_closing_receipt_instead_of_adding_rows(self):
+        # #1098: every pass used to append; the statement window alone changes.
+        ident = self.instance()
+        client = self.amount_client([".123"])
+        first = self.now
+        for _ in range(6):
+            self.assertEqual(
+                inspect_pending_invoices(self.repo, self.scope.tenant_id, client)[
+                    "checked"
+                ],
+                1,
+            )
+            self.now += INTERVAL
+        self.now -= INTERVAL
+        rows = self.receipts(ident)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["observed_at"], first)
+        self.assertEqual(rows[0]["facts"]["window_end"], int(first))
+        # The newest receipt equals what an append-every-pass writer leaves.
+        self.assertEqual(rows[1]["observed_at"], self.now)
+        self.assertEqual(rows[1]["facts"]["window_end"], int(self.now))
+        self.assertEqual(rows[1]["facts"]["reported_cost_microusd"], 123_000)
+        self.assertEqual(self.status()["instance"]["state"], "current")
+        self.assertEqual(self.status()["instance"]["observed_at"], self.now)
+        self.assertEqual(client.vast_charges.call_count, 6)
+        # Interval throttling still reads the moved receipt.
+        self.assertEqual(
+            inspect_pending_invoices(self.repo, self.scope.tenant_id, client)["state"],
+            "not_due",
+        )
+        self.now += 2 * INTERVAL
+        self.assertEqual(self.status()["instance"]["state"], "overdue")
+
+    def test_every_changed_result_starts_a_new_receipt_run(self):
+        ident = self.instance()
+        amounts = [".123"]
+        client = self.amount_client(amounts)
+        plan = [".123", ".123", ".123", ".456", ".456", None, None, None, ".456"]
+        for amount in plan:
+            amounts[0] = amount
+            inspect_pending_invoices(self.repo, self.scope.tenant_id, client)
+            self.now += INTERVAL
+        rows = self.receipts(ident)
+        states = [
+            (r["facts"]["reason_code"], r["facts"]["reported_cost_microusd"])
+            for r in rows
+        ]
+        self.assertEqual(
+            states,
+            [
+                ("provider_statement_not_final", 123_000),
+                ("provider_statement_not_final", 123_000),
+                ("provider_statement_not_final", 456_000),
+                ("provider_statement_not_final", 456_000),
+                ("provider_charge_read_unavailable", None),
+                ("provider_charge_read_unavailable", None),
+                ("provider_statement_not_final", 456_000),
+            ],
+        )
+        # Every run keeps its first observation time.
+        start = rows[0]["observed_at"]
+        self.assertEqual(
+            [r["observed_at"] for r in rows[::2]],
+            [start, start + 3 * INTERVAL, start + 5 * INTERVAL, start + 8 * INTERVAL],
+        )
+        self.assertEqual(rows[-1]["observed_at"], start + 8 * INTERVAL)
+
+    def test_concurrent_pass_in_the_same_interval_neither_adds_nor_moves_twice(self):
+        ident = self.instance()
+        client = self.amount_client([".123"])
+        for _ in range(2):
+            inspect_pending_invoices(self.repo, self.scope.tenant_id, client)
+            self.now += INTERVAL
+        before = self.receipts(ident)
+        other = self.amount_client([".123"])
+
+        def concurrent(start, end):
+            inspect_pending_invoices(self.repo, self.scope.tenant_id, other)
+            return read_vast_charges(
+                lambda *_: page([charge(start=start, end=end, amount=".123")]),
+                start,
+                end,
+            )
+
+        racing = SimpleNamespace(vast_charges=Mock(side_effect=concurrent))
+        result = inspect_pending_invoices(self.repo, self.scope.tenant_id, racing)
+        self.assertEqual(result["checked"], 0)
+        after = self.receipts(ident)
+        self.assertEqual(len(after), 2)
+        self.assertEqual(after[0], before[0])
+        self.assertEqual(after[1]["id"], before[1]["id"])
+        self.assertEqual(after[1]["observed_at"], self.now)
+
+    def test_stale_closing_receipt_is_not_moved_or_duplicated(self):
+        from studio_platform.invoice_checks import _extend_run, _recent
+
+        ident = self.instance()
+        client = self.amount_client([".123"])
+        for _ in range(2):
+            inspect_pending_invoices(self.repo, self.scope.tenant_id, client)
+            self.now += INTERVAL
+        with self.repo.engine.connect() as conn:
+            stale = _recent(conn, [ident], depth=2)[ident]
+        inspect_pending_invoices(self.repo, self.scope.tenant_id, client)
+        moved = self.receipts(ident)
+        with self.repo.transaction() as conn:
+            self.assertFalse(
+                _extend_run(conn, stale, dict(stale[0]["facts"]), self.now + 1)
+            )
+        self.assertEqual(self.receipts(ident), moved)
+
+    def test_closing_receipt_is_not_moved_past_a_newer_or_changed_neighbour(self):
+        from studio_platform.invoice_checks import _extend_run, _recent
+
+        ident = self.instance()
+        client = self.amount_client([".123"])
+        for _ in range(2):
+            inspect_pending_invoices(self.repo, self.scope.tenant_id, client)
+            self.now += INTERVAL
+        with self.repo.engine.connect() as conn:
+            seen = _recent(conn, [ident], depth=2)[ident]
+        facts = dict(seen[0]["facts"])
+        # A racing pass appended a different result after our read.
+        with self.repo.transaction() as conn:
+            conn.execute(
+                insert(scaler_receipts).values(
+                    id=str(uuid.uuid4()),
+                    intent_id=ident,
+                    operation=OPERATION,
+                    observed_at=seen[0]["observed_at"] + 1,
+                    facts={**facts, "reported_cost_microusd": 1},
+                )
+            )
+        before = self.receipts(ident)
+        with self.repo.transaction() as conn:
+            self.assertFalse(_extend_run(conn, seen, facts, self.now))
+        self.assertEqual(self.receipts(ident), before)
+        # The receipt before the closing one changed after our read.
+        with self.repo.transaction() as conn:
+            conn.execute(
+                delete(scaler_receipts).where(
+                    scaler_receipts.c.observed_at == seen[0]["observed_at"] + 1
+                )
+            )
+            conn.execute(
+                update(scaler_receipts)
+                .where(scaler_receipts.c.id == seen[1]["id"])
+                .values(observed_at=seen[1]["observed_at"] - 1)
+            )
+        before = self.receipts(ident)
+        with self.repo.transaction() as conn:
+            self.assertFalse(_extend_run(conn, seen, facts, self.now))
+        self.assertEqual(self.receipts(ident), before)
+        # Unchanged neighbours: the closing receipt moves.
+        with self.repo.engine.connect() as conn:
+            fresh = _recent(conn, [ident], depth=2)[ident]
+        with self.repo.transaction() as conn:
+            self.assertTrue(_extend_run(conn, fresh, facts, self.now))
+        self.assertEqual(self.receipts(ident)[-1]["observed_at"], self.now)
+
     def test_existing_active_tick_checks_once_per_interval_without_new_demand_loop(
         self,
     ):

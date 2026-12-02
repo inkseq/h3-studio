@@ -82,6 +82,7 @@ test_payments test_payments_routes
 test_content_policy test_output_moderation test_content_admission
 test_content_film
 test_quality_tiers test_quality_views test_quality_authoring test_quality_http
+test_invoice_checks test_invoice_checks_retention
 """.split())
 
 # CPU ffmpeg/font fixtures have additional process/codec costs. These multipliers
