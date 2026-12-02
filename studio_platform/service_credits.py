@@ -35,6 +35,13 @@ RELEASE_REASONS = frozenset(
         "stale_unattached",
     }
 )
+# One request is a single bounded provider call (120 s picture, 60 s voice) plus
+# storage. A charged request never attaches after ATTACH_DEADLINE_SECONDS, and
+# recovery only settles holds older than STALE_AFTER_SECONDS, so the two cannot
+# meet: by then the request is dead or has already refused to deliver. Both
+# are measured on the ledger clock (repo.clock), which also dates the hold.
+ATTACH_DEADLINE_SECONDS = 600
+STALE_AFTER_SECONDS = 1800
 _BINDING_KEYS = {
     "tenant",
     "owner",
@@ -390,6 +397,26 @@ def service_hold(
     return {**result, "hold": result["entry"], "terminal": None, "attachment": None}
 
 
+def _end(connection, repo, row, hold, kind, reason, service, reference_id):
+    """Write the one terminal entry of a hold, in the shape _context verifies."""
+    return credits._change(
+        connection,
+        row,
+        kind=kind,
+        amount=-hold["held_delta"] if kind == "capture" else 0,
+        held_delta=-hold["held_delta"],
+        reference_type=service,
+        reference_id=reference_id,
+        actor=hold["actor"],
+        reason=reason,
+        idempotency_key=reference_id + ":" + kind,
+        now=repo.clock(),
+        price_revision=hold["price_revision"],
+        origin=hold["origin"],
+        fingerprint=request_hash({"hold": hold["id"], "kind": kind}),
+    )
+
+
 def _terminal(
     connection,
     repo,
@@ -416,22 +443,7 @@ def _terminal(
     )
     if kind == "capture" and attachment is None:
         raise credits.CreditError("credit_attachment_required")
-    result = credits._change(
-        connection,
-        row,
-        kind=kind,
-        amount=-hold["held_delta"] if kind == "capture" else 0,
-        held_delta=-hold["held_delta"],
-        reference_type=service,
-        reference_id=reference_id,
-        actor=hold["actor"],
-        reason=reason,
-        idempotency_key=reference_id + ":" + kind,
-        now=repo.clock(),
-        price_revision=hold["price_revision"],
-        origin=hold["origin"],
-        fingerprint=request_hash({"hold": hold["id"], "kind": kind}),
-    )
+    result = _end(connection, repo, row, hold, kind, reason, service, reference_id)
     return {
         **result,
         "hold": hold,
@@ -469,4 +481,128 @@ def service_release(
         kind="release",
         reason=reason,
         service=service,
+    )
+
+
+def attach_guard(repo, scope, reference_id, deadline, *, service=REFERENCE_TYPE):
+    """Guided.mutate guard for a charged attachment: refuse it once it is too late.
+
+    It runs inside the attach transaction, after owner_reference_gate, the lock
+    recovery takes before it settles a hold. So either the attachment commits
+    first and recovery captures it, or recovery ends the hold first and this
+    refuses: past the ledger-clock deadline, or once the hold has a terminal entry.
+    """
+
+    def check(connection):
+        if repo.clock() > deadline:
+            raise credits.CreditError("credit_attach_closed")
+        if not credits._ready(connection):
+            raise credits.CreditError("credit_attachment_outcome_unconfirmed")
+        user = credits._user(connection, scope.tenant_id, scope.owner_id)
+        ended = connection.execute(
+            select(entries.c.id).where(
+                entries.c.tenant == scope.tenant_id,
+                entries.c.user_id == user["id"],
+                entries.c.reference_type == service,
+                entries.c.reference_id == reference_id,
+                entries.c.kind.in_(("capture", "release")),
+            )
+        ).first()
+        if ended is not None:
+            raise credits.CreditError("credit_attach_closed")
+
+    return check
+
+
+def settle_stale(
+    connection, repo, scope, reference_id, *, binding, service=REFERENCE_TYPE
+):
+    """Recovery only: end an old open hold from its own evidence; never open one.
+
+    A delivered request is captured, exactly as its own replay would. One with
+    no attachment is released as stale_unattached. Unconfirmed evidence raises
+    and the hold stays open for a later pass.
+    """
+    checked, _user, hold, terminal = _context(
+        connection, scope, reference_id, binding, service
+    )
+    if (
+        hold is None
+        or terminal
+        or hold["created_at"] > repo.clock() - STALE_AFTER_SECONDS
+    ):
+        return None
+    if _attachment(connection, checked, service=service) is not None:
+        return service_capture(
+            connection, repo, scope, reference_id, binding=binding, service=service
+        )
+    return service_release(
+        connection,
+        repo,
+        scope,
+        reference_id,
+        binding=binding,
+        reason="stale_unattached",
+        service=service,
+    )
+
+
+def release_unstarted(connection, repo, tenant, owner, reference_id):
+    """Recovery only: an old picture hold whose request never wrote its start fence.
+
+    The picture model is called only after that fence commits, so nothing was
+    drawn and no frozen binding exists to check. Any start or attachment receipt
+    for the request id, in any project of the owner, leaves the hold open.
+    """
+    lock_account_gate(connection)
+    owner_reference_gate(connection, tenant, owner)
+    lock_owner(connection, tenant, owner)
+    if not credits._ready(connection) or not inspect(connection).has_table(
+        edit_receipts.name
+    ):
+        return None
+    user = credits._user(connection, tenant, owner)
+    rows = [
+        dict(row)
+        for row in connection.execute(
+            select(entries).where(
+                entries.c.tenant == tenant,
+                entries.c.user_id == user["id"],
+                entries.c.reference_type == REFERENCE_TYPE,
+                entries.c.reference_id == reference_id,
+            )
+        ).mappings()
+    ]
+    request_id = reference_id.removeprefix(REFERENCE_TYPE + ":")
+    fenced = connection.execute(
+        select(edit_receipts.c.key).where(
+            edit_receipts.c.tenant == tenant,
+            edit_receipts.c.owner == owner,
+            edit_receipts.c.key.in_(
+                (
+                    "story-chat-image-start-" + request_id,
+                    "story-chat-image-" + request_id,
+                )
+            ),
+        )
+    ).first()
+    if (
+        len(rows) != 1
+        or rows[0]["kind"] != "hold"
+        or rows[0]["amount"] != 0
+        or rows[0]["idempotency_key"] != reference_id + ":hold"
+        or rows[0]["created_at"] > repo.clock() - STALE_AFTER_SECONDS
+        or fenced is not None
+    ):
+        return None
+    row = credits._account(connection, tenant, user["id"], now=repo.clock())
+    return _end(
+        connection,
+        repo,
+        row,
+        rows[0],
+        "release",
+        "stale_unattached",
+        REFERENCE_TYPE,
+        reference_id,
     )
