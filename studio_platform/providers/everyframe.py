@@ -13,6 +13,7 @@ Credentials: `runtime-secrets/everyframe.json` in the data volume, installed by
 the host like runpod-enhance.json: `{"api_key": ...}`.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -280,7 +281,22 @@ class EveryFrameBackend:
             raise BackendError("everyframe_status_unavailable")
         return render
 
+    def submission_identity(self):
+        """A non-secret fingerprint of the vendor account a submit goes out as.
+
+        A "not found" counts only from the account the POST was sent as: after
+        a key rotation or an account switch the vendor's read is of another one.
+        """
+        digest = hashlib.sha256(
+            b"inkseq-everyframe-submitter\0" + self.config().api_key.encode()
+        )
+        return "everyframe:" + digest.hexdigest()[:16]
+
     def reconcile(self, tag, task_id=None):
+        # POST /render carries no reference of ours and no read here finds a
+        # render without its id, so a lost answer can only be `unknown`. The
+        # worker ends such a job (job_submission_reconcile) once this can answer
+        # `not_found` from a vendor read by the original submission identity.
         return Outcome("unknown") if task_id is None else self.poll(tag, task_id)
 
     def poll(self, tag, task_id):

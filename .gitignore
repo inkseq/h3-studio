@@ -1230,3 +1230,5 @@ inventory.json
 !studio_platform/payment_revenue.py
 !tests/test_admin_money.py
 !.gitleaks.toml
+!studio_platform/job_submission_reconcile.py
+!tests/test_hosted_submission_unknown.py
