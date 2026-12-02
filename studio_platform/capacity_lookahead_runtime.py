@@ -39,6 +39,18 @@ def idle_seconds(service, connection, profile):
     return rules(service, connection, profile)["value"]["boot_seconds"]
 
 
+def expected_idle(service, value, boot_seconds):
+    """The idle hold a lookahead start must carry: the start rules' boot time,
+    or a bound serverless lane's own shorter hold (#1267)."""
+    from .dialout_capacity import lane_idle
+
+    held = lane_idle(
+        getattr(getattr(service, "capacity", None), "client", None),
+        value.get("request", {}).get("backend"),
+    )
+    return boot_seconds if held is None else min(boot_seconds, held)
+
+
 def same_work(left, right):
     a, b = left["execution_plan"], right["execution_plan"]
     return (
@@ -221,7 +233,7 @@ def enforce(service, connection, value, profile, usage, now):
     )
     require(
         value.get("lifecycle", {}).get("idle_shutdown_seconds")
-        == snapshot["policy"]["boot_seconds"],
+        == expected_idle(service, value, snapshot["policy"]["boot_seconds"]),
         "dstack_demand_changed",
     )
     require(snapshot["decision"]["start_count"] > 0, "dstack_lookahead_covered")
