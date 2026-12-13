@@ -38,8 +38,16 @@ rsync -a --delete --exclude=.git --exclude=node_modules --exclude=local-ci \
   --exclude=local-release --exclude=.build-cache \
   --exclude=__pycache__ --exclude='*.pyc' "$src/" "$dest/"
 
+# `wsl.exe -e bash` is not an interactive shell, so nvm has put no Node on PATH. Without one,
+# every gate that runs JavaScript fails after the whole run. Use the newest Node nvm has.
+if ! command -v node >/dev/null 2>&1; then
+  nvm_bin=$(ls -d "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null | sort -V | tail -1)
+  [ -n "$nvm_bin" ] && [ -x "$nvm_bin/node" ] && export PATH="$nvm_bin:$PATH"
+fi
+command -v node >/dev/null 2>&1 || { echo "local CI needs Node on PATH (none found, also not under ~/.nvm)" >&2; exit 2; }
+
 cd "$dest"
-echo "$tool in $dest"
+echo "$tool in $dest (node $(node --version))"
 set +e
 "$python" tools/$tool "$@"
 code=$?
