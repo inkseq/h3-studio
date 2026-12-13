@@ -50,23 +50,33 @@ test('a designed voice cannot say a line', () => {
   assert.equal(voiceSpeaks(voices, 'gone'), true);
 });
 
-test('voice-over offers the cast first, each voice once, only voices the catalog has', () => {
+test('voice-over offers the cast first, each voice once, only voices that can speak', () => {
+  // The shape /v1/voices answers with: a name per language, and `speaks` false for a sample only.
   const catalog = [
-    { id: 'v1', name: 'Mara' },
-    { id: 'v2', name: 'Theo' },
-    { id: 'v3', name: 'Ines' },
+    { id: 'v1', name: { zh: '沉稳', en: 'Steady' }, speaks: true },
+    { id: 'v2', name: { zh: '明亮', en: 'Bright' }, speaks: true },
+    { id: 'v3', name: { zh: '讲述', en: 'Narrator' } },
+    { id: 'v4', name: { zh: '小女孩', en: 'Little girl' }, speaks: false },
   ];
   const cast = [
     { name: 'Old fisherman', voiceId: 'v2' },
     { name: 'His son', voiceId: 'v2' },
     { name: 'Ghost', voiceId: 'gone' },
     { name: 'Narrator', voiceId: '' },
+    { name: 'Her daughter', voiceId: 'v4' },
   ];
-  const { people, voices } = voiceOverChoices(cast, catalog);
+  const { people, voices } = voiceOverChoices(cast, catalog, 'zh');
   assert.deepEqual(people, [{ id: 'v2', label: 'Old fisherman' }]);
+  assert.deepEqual(voices, [
+    { id: 'v1', label: '沉稳' },
+    { id: 'v3', label: '讲述' },
+  ]);
+  // Every label is text the page can show: a name object as a child takes the whole page down.
+  const english = voiceOverChoices(cast, catalog, 'en').voices;
   assert.deepEqual(
-    voices.map((v) => v.id),
-    ['v1', 'v3'],
+    english.map((v) => v.label),
+    ['Steady', 'Narrator'],
   );
+  assert.equal(voiceOverChoices([], [{ id: 'v9', name: {} }], 'zh').voices[0].label, 'v9');
   assert.deepEqual(voiceOverChoices(undefined, undefined), { people: [], voices: [] });
 });
