@@ -115,7 +115,8 @@ def quiet(nonce):
 def qualify(prior, expected):
     pins(expected)
     cfg = h.validate_config(h.read(h.CONFIG),Path('/var/lib/cloud/data/instance-id').read_text().strip())
-    h.require(cfg['environment'] == 'production', 'backup_ack_production_only')
+    # Staging or production, each with its own host and reviewed bucket (#1098).
+    h.require(h.capture_ack_target(cfg), 'backup_ack_target_refused')
     h.protected(h.HELPERS, True)
     sys.path.insert(0,str(h.HELPERS))
     import release
@@ -178,8 +179,7 @@ def validate_candidate(prior, cfg, value):
     start, checked, adopted = (h.capture_timestamp(value[k]) for k in ('listing_started_at','checked_at','acknowledged_at'))
     h.require(value['evidence'] == evidence and failure <= start <= checked <= adopted
               and (adopted-start).total_seconds() <= 300, 'backup_ack_listing_stale')
-    h.require(cfg['target']['bucket'] == 'sixnine-business-backup-829135631045-ap-southeast-1',
-              'backup_ack_target_refused')
+    h.require(h.capture_ack_target(cfg), 'backup_ack_target_refused')
 
 
 def no_writer(nonce):

@@ -244,6 +244,170 @@ class GenericCaptureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
+    def staging(self):
+        """Switch the fixture to staging's own host and reviewed bucket (#1098)."""
+        bucket = h.CAPTURE_ACK_BUCKETS['staging']
+        self.cfg = {
+            'environment': 'staging',
+            'instance_id': h.HOSTS['staging'],
+            'target': {'bucket': bucket},
+        }
+        self.listing = {**self.listing, 'bucket': bucket}
+        return bucket
+
+    def full_config(self, environment, bucket):
+        return {
+            'version': 1,
+            'environment': environment,
+            'instance_id': h.HOSTS[environment],
+            'target': {
+                'account_id': '829135631045',
+                'region': 'ap-southeast-1',
+                'bucket': bucket,
+                'kms_key_arn': 'arn:aws:kms:ap-southeast-1:829135631045:key/'
+                + '0' * 36,
+                'role_arn': 'arn:aws:iam::829135631045:role/backup',
+            },
+        }
+
+    def qualify(self, cfg):
+        """The real qualification; only host reads, release files and Docker are faked."""
+        app = json.dumps({'image': self.expected['image'], 'running': True})
+        with (
+            mock.patch.object(ack, 'pins'),
+            mock.patch.object(h, 'read', return_value=cfg),
+            mock.patch.object(ack, 'Path') as path,
+            mock.patch.object(h, 'HELPERS', self.root),
+            mock.patch.object(sys, 'path', list(sys.path)),
+            mock.patch.dict(sys.modules, {'release': mock.Mock()}),
+            mock.patch.object(h, 'approved_image'),
+            mock.patch.object(h, 'docker', return_value=app),
+            mock.patch.object(ack, 'quiet') as quiet,
+        ):
+            path.return_value.read_text.return_value = cfg['instance_id'] + '\n'
+            result = ack.qualify(self.prior, self.expected)
+            quiet.assert_called_once_with(self.intent['operation_id'])
+            return result
+
+    def test_qualify_binds_each_environment_to_its_own_host_and_bucket(self):
+        buckets = h.CAPTURE_ACK_BUCKETS
+        self.assertEqual(set(buckets), {'production', 'staging'})
+        self.assertNotEqual(buckets['staging'], buckets['production'])
+        for environment in ('production', 'staging'):
+            cfg = self.full_config(environment, buckets[environment])
+            with self.subTest(environment=environment):
+                self.assertEqual(
+                    self.qualify(cfg), (cfg, h.capture_evidence(self.prior))
+                )
+        for environment, bucket in (
+            ('staging', buckets['production']),
+            ('production', buckets['staging']),
+            # Valid for the config reader, but not a reviewed bucket.
+            ('staging', 'inkseq-business-backup-staging-test'),
+            ('production', 'sixnine-business-backup-test'),
+        ):
+            with (
+                self.subTest(environment=environment, bucket=bucket),
+                self.assertRaisesRegex(ValueError, 'backup_ack_target_refused'),
+            ):
+                self.qualify(self.full_config(environment, bucket))
+        # An unknown environment: the config reader refuses it, and so does the table.
+        cfg = {
+            **self.full_config('staging', buckets['staging']),
+            'environment': 'preview',
+        }
+        with self.assertRaisesRegex(ValueError, 'backup_host_mismatch'):
+            self.qualify(cfg)
+        with (
+            mock.patch.dict(h.HOSTS, {'preview': cfg['instance_id']}),
+            self.assertRaisesRegex(ValueError, 'backup_ack_target_refused'),
+        ):
+            self.qualify(cfg)
+
+    def test_staging_acknowledgement_unblocks_later_days_on_staging_only(self):
+        staging = self.staging()
+        production = h.CAPTURE_ACK_BUCKETS['production']
+        with self.assertRaisesRegex(ValueError, 'prior_outcome'):
+            self.check()
+        original = h.capture_evidence(self.prior)
+        before = self.bytes()
+        with (
+            mock.patch.object(ack, 'qualify', return_value=(self.cfg, original)),
+            mock.patch.object(ack, 'negative_listing', return_value=self.listing),
+        ):
+            result = ack.adopt(self.prior, self.expected, execute=True)
+            with self.assertRaises(ValueError):
+                ack.adopt(self.prior, self.expected, execute=True)
+        self.assertEqual(result['state'], 'failed_capture_reconciled_not_completed')
+        self.assertFalse(result['completed'])
+        written = self.bytes()
+        self.assertEqual(
+            json.loads(written.pop(h.FAILED_CAPTURE_ACK))['bucket'], staging
+        )
+        self.assertEqual(written, before)
+        # The timer's reader lets the next days run; the failed day stays failed.
+        self.assertFalse(self.check())
+        self.assertFalse(self.check('2030-01-04'))
+        self.assertFalse((self.prior / 'completed.json').exists())
+        for day in ('2030-01-02', '2030-01-01'):
+            with self.subTest(day=day), self.assertRaises(ValueError):
+                self.check(day)
+        for cfg in (
+            {**self.cfg, 'environment': 'production'},
+            {**self.cfg, 'instance_id': h.HOSTS['production']},
+            {**self.cfg, 'target': {'bucket': production}},
+            {**self.cfg, 'target': {'bucket': 'inkseq-business-backup-staging-test'}},
+            {**self.cfg, 'environment': 'preview'},
+            {**self.cfg, 'environment': ['staging']},
+            {**self.cfg, 'target': None},
+            # Production's own valid config never accepts staging's attestation.
+            {
+                'environment': 'production',
+                'instance_id': h.HOSTS['production'],
+                'target': {'bucket': production},
+            },
+            {
+                'environment': 'production',
+                'instance_id': h.HOSTS['production'],
+                'target': {'bucket': staging},
+            },
+        ):
+            with self.subTest(cfg=cfg), self.assertRaises(ValueError):
+                self.check(cfg=cfg)
+
+    def test_crossed_environment_or_unreviewed_bucket_never_writes(self):
+        buckets = h.CAPTURE_ACK_BUCKETS
+        original = h.capture_evidence(self.prior)
+        for environment, bucket in (
+            ('staging', buckets['production']),
+            ('production', buckets['staging']),
+            ('staging', 'inkseq-business-backup-staging-test'),
+            ('preview', buckets['staging']),
+        ):
+            cfg = {
+                'environment': environment,
+                'instance_id': h.HOSTS.get(environment, h.HOSTS['staging']),
+                'target': {'bucket': bucket},
+            }
+            with (
+                self.subTest(environment=environment, bucket=bucket),
+                mock.patch.object(ack, 'qualify', return_value=(cfg, original)),
+                mock.patch.object(
+                    ack,
+                    'negative_listing',
+                    return_value={**self.listing, 'bucket': bucket},
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, 'backup_ack_target_refused'):
+                    ack.adopt(self.prior, self.expected, execute=True)
+                self.assertFalse((self.prior / h.FAILED_CAPTURE_ACK).exists())
+        # A production attestation is valid on production and never under staging's config.
+        self.install()
+        self.assertFalse(self.check())
+        self.staging()
+        with self.assertRaisesRegex(ValueError, 'ack_invalid'):
+            self.check()
+
     def test_capture_phase_semantics_even_when_attested_hashes_match(self):
         bad = json.loads((self.prior / 'phase-snapshot-unknown.json').read_text())
         for update in (
@@ -752,6 +916,44 @@ class FailedTransferTests(unittest.TestCase):
                 self.check(cfg=cfg)
         (self.prior / 'phase-transfer-unknown.json').unlink()
         with self.assertRaises(ValueError):
+            self.check()
+
+    def test_staging_cannot_use_the_upload_acknowledgement(self):
+        # #1098 opened only the capture mode to staging; --transfer stays production only.
+        bucket = h.CAPTURE_ACK_BUCKETS['staging']
+        staging = {
+            'version': 1,
+            'environment': 'staging',
+            'instance_id': h.HOSTS['staging'],
+            'target': {
+                **self.cfg['target'],
+                'bucket': bucket,
+                'kms_key_arn': 'arn:aws:kms:ap-southeast-1:829135631045:key/'
+                + '0' * 36,
+            },
+        }
+        self.assertTrue(h.capture_ack_target(staging))
+        with (
+            mock.patch.object(ack, 'pins'),
+            mock.patch.object(h, 'read', return_value=staging),
+            mock.patch.object(ack, 'Path') as path,
+        ):
+            path.return_value.read_text.return_value = staging['instance_id']
+            with self.assertRaisesRegex(ValueError, 'backup_ack_production_only'):
+                ack.qualify_transfer(self.prior, self.expected)
+        # The same failed upload recorded on staging's own host and bucket: the
+        # evidence is well formed, and the timer's reader still refuses the host.
+        self.cfg = staging
+        self.target = {**staging['target'], 'prefix': 'business-backups/' + self.NONCE}
+        self.write('target.json', self.target)
+        self.write(
+            'output/transfer/intent.json',
+            {**self.transport_intent, 'target': self.target},
+        )
+        self.listing = {**self.listing, 'bucket': bucket}
+        h.transfer_evidence(self.prior, staging)
+        self.install()
+        with self.assertRaisesRegex(ValueError, 'backup_failed_capture_host_refused'):
             self.check()
 
     def test_plan_writes_nothing_and_execute_writes_one_ack_then_refuses_replay(self):
