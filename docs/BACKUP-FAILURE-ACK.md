@@ -13,6 +13,12 @@ Version 2 moves operation-specific hashes from source into a root-owned 0600
 under the existing release lock. The original state directory must be 0700 and
 its parents protected. The application cannot grant itself this exception.
 
+The capture acknowledgement runs on staging and on production (#1098). Each
+environment is accepted only as one reviewed triple of environment, host and
+its own backup bucket (`CAPTURE_ACK_BUCKETS` in `business_backup.py`); an
+acknowledgement made under one never validates under the other. The upload
+acknowledgement (`--transfer`) stays production only.
+
 The accepted evidence inventory is deliberately narrow: `intent.json`,
 `phase-snapshot-started.json`, and `phase-snapshot-unknown.json`. Each must be a
 protected regular file, bounded to 64 KiB, with stable identity and strict phase
@@ -24,7 +30,7 @@ Existing reviewed version 1 acknowledgments remain on their unchanged reader.
 
 ## Reviewed adoption procedure
 
-1. Reconcile the original failure and current production state. Post a #193 hold
+1. Reconcile the original failure and the current state of the host it is run on. Post a #193 hold
    while pinning the release. Confirm this PR has its one Claude Tier2 review and
    the qualified release contains the underlying capture fix. Never stop customer
    work to force the gate. A board card or acknowledgment is not deployment permission.

@@ -16,17 +16,18 @@ changed in production on this day?" without reading commit logs.
 
 Promotions before this file existed are recorded on their promotion issues.
 
-## Pending: the batch after `98135c98`
+## 2026-12-15: `3295ac1f`
 
-- **Date (UTC):** pending
-- **Promoted commit:** pending. Main was
-  `3295ac1f7912f07be83fb0d2aff74e54618e7110` when this entry was written.
+- **Date (UTC):** 2026-12-15, 14:10.
+- **Promoted commit:** `3295ac1f7912f07be83fb0d2aff74e54618e7110`
+  (platform and its frontend).
 - **Production before:** platform
   `98135c987c9d7fad2b6ff05ff0e46a3e0fb23d96`.
-- **Range:** `git log --first-parent 98135c98..<promoted commit>`. Pull
-  requests #1332, #1333, #1336, #1338, #1347, #1351, #1370 (which carries
-  #1348, #1349, #1350, #1352, #1353, #1354, #1357, #1362 and two web syncs),
-  #1372, and the image digest updates #954 and #956.
+- **Range:** `git log --first-parent 98135c98..3295ac1f`. Pull requests
+  #1332, #1333, #1336, #1338, #1347, #1351, #1370 (which carries #1348, #1349,
+  #1350, #1352, #1353, #1354, #1357, #1362 and two web syncs), #1372, and the
+  image digest updates #954 and #956.
+- **Record:** the acceptance note on #997, the production receipt on #1300.
 
 ### What users will notice
 
@@ -102,14 +103,13 @@ Accepted on staging:
 
 - Full local CI passed on the batch head and on #1372 (their `local-ci`
   statuses).
-- Staging ran the eight folded pull requests from 2026-12-02 and everything
-  but the last batch commit from 2026-12-13: release receipts healthy,
-  journeys 16 of 16 (#1370).
+- Staging ran the eight folded pull requests from 2026-12-02. The promoted
+  commit itself was built and deployed to staging by CI and its journeys
+  passed; the host read back healthy with no restarts.
 - Voice-over: the dialog, quote, usage bar and placement were walked as a
-  normal test user on 2026-12-13. One real line was made on 2026-12-16 with
-  staging on the CI-built `9f0be2b7`: the block landed on the sound lane, the
-  story kept it after a reload, the audio measured as speech, and the credits
-  moved by the quoted amount (#997).
+  normal test user. One real line was made on the CI-built `9f0be2b7`: the
+  block landed on the sound lane, the story kept it after a reload, the audio
+  measured as speech, and the credits moved by the quoted amount (#997).
 - The one-off receipt cleanup ran on staging on 2026-12-02 (#1098).
 
 Not checked on staging:
@@ -117,46 +117,41 @@ Not checked on staging:
 - Voice-over in an exported film. Export also renders missing shots, which is
   a paid render; it rides with the next paid export walk (#997, #798).
 - The upload store timing after #1349 (#1192).
-- The read-only count that #1353 asks for before a promotion: no result is
-  recorded on #1209.
 - The end of a lost hosted submission (#1354): it cannot happen with the
   current vendor adapter.
 - The business backup helper of #1336: staging's daily backup is still
   blocked (#1098).
 
-Not exercised on production:
+Read back on production after the promotion:
 
-- Nothing under "What users will notice" or "In the promoted application"
-  has run on production yet.
-- The lookup index adoption, the receipt cleanup, backend error reporting and
-  the first stale-hold pass (see the steps below).
+- `app_ready` on the promoted commit; application, controller and capacity
+  server healthy with no restarts; the site answers; the frontend reports the
+  promoted commit.
+- The stale-hold count (#1353): nothing to charge, release or leave open.
+- Nothing under "What users will notice" was exercised on production: no
+  sign-in, generation, voice or payment was made there.
 
-### Follow-up steps on production
+### Done on production with this promotion
 
-From the pull requests, issues and release tools named; each keeps its own
-gate.
+1. **Stale holds counted (#1353)** before and after the promotion: none open
+   (#1209).
+2. **Lookup indexes adopted (#1300)** under [LOOKUP-INDEXES.md](LOOKUP-INDEXES.md),
+   after a manual database snapshot, under the release lock and with no open
+   job: revision `20261022_0007` to `20261026_0008` in 8 seconds, schema check
+   matching before and after.
+3. **Receipt cleanup run (#1357):** the dry run planned 173,067 of 177,732
+   inspection receipts (65,445 of them differing only in statement fields);
+   `--apply` removed exactly those and a second dry run planned nothing.
 
-1. **Before the promotion: count the stale holds (#1353).** Run the read-only
-   `python -m studio_platform.service_credits_recovery --count` off-peak and
-   note its three numbers on #1209. The first pass after the promotion
-   settles those holds.
-2. **With the promotion: backend error reporting (#1356).** Dry-run
-   `INKSEQ_SENTRY_DSN` and `INKSEQ_DEPLOYMENT_TARGET=production` against the
-   production host, apply them through the reviewed maintenance path so the
-   promotion recreates the containers with them, then send one sanitized test
-   event and see it arrive with `environment=production`. #1356 also asks to
-   check first whether production relies on defaults for
-   `INKSEQ_INKY_CONFIG_FILE`, `INKSEQ_RESOURCE_PROFILE` and
-   `INKSEQ_CPU_CGROUP_PARENT`.
-3. **The lookup index, then the receipt cleanup (#1357, #1300).** Production
-   lacked `ix_scaler_intent_operation` (revision `20261026_0008`) when #1300
-   was read on 2026-11-23; #1300 plans its adoption together with this
-   promotion, under [LOOKUP-INDEXES.md](LOOKUP-INDEXES.md). The cleanup waits
-   for the promotion (#1370): run
-   `python -m studio_platform.invoice_checks_retention` as a dry run, read
-   `provenance_only_rows`, and only then `--apply`. `--apply` refuses without
-   the index.
-4. **Timing.** A promotion that finds `release.lock` busy is refused before
-   any change and is not resubmitted for production
-   (`tools/deploy_aws_release.py`). Daily retention takes the lock at 17:30
-   UTC (`deploy/platform/inkseq-release-retention.timer`).
+### Still to do on production
+
+- **Backend error reporting (#1356)** was not turned on with this promotion.
+  It needs its own dry run of `INKSEQ_SENTRY_DSN` and
+  `INKSEQ_DEPLOYMENT_TARGET=production` against the production host and takes
+  effect at the promotion after that.
+- **The length of an invoice pass** after the index and the cleanup has not
+  been read yet (#1300).
+- **Timing rule for later promotions.** A promotion that finds `release.lock`
+  busy is refused before any change and is not resubmitted for production
+  (`tools/deploy_aws_release.py`). Daily retention takes the lock at 17:30
+  UTC (`deploy/platform/inkseq-release-retention.timer`).
