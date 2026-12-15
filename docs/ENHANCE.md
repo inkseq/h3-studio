@@ -43,9 +43,9 @@ Enhance reuses the existing plan → job → worker → collection path, so hold
 ## Endpoint scaled to zero by RunPod (#1369)
 RunPod lowers `workersMax` on an endpoint that gets no requests: to 2 after three days and to 0 after seven. At 0 nothing runs.
 - Before `/run` the backend reads the endpoint's `workersMax` from RunPod's GraphQL API with the same key (`providers/runpod_endpoints.py`; kept 5 minutes, 30 seconds while it is 0, 5 second timeout). At 0 no job is sent: the job fails with `serverless_endpoint_scaled_to_zero`, at no cost, and its credit hold is released. A `/run` answered 409 is a refusal too (`submission_rejected`).
-- A read that fails changes nothing: the last known limit stays, and with none known the job is submitted.
-- The health sweep reads the same limit for every configured lane and raises `capacity_serverless_endpoint_zero` (detail `enhance` or `generation`) once each time an endpoint goes to 0.
-- The platform never changes the endpoint. An operator raises max workers in the RunPod console, to `SLOTS` in `enhance_plans.py` for enhance; through GraphQL, `saveEndpoint` replaces the whole endpoint, so every field read must be sent back. Enhance accepts jobs again within 30 seconds.
+- A read that fails changes nothing: the last known limit stays, and with none known the job is submitted. A 0 that no read has confirmed for 2 minutes stops refusing, so a restored endpoint is not held back while RunPod's API cannot be read; `/run` then answers for itself.
+- The health sweep reads the same limit for every configured lane and raises `capacity_serverless_endpoint_zero` (detail `enhance` or `generation`) once each time an endpoint goes to 0. A restarted controller continues the stored episode for an endpoint it has only read at 0, so one left at 0 on purpose does not alert at every restart.
+- The platform never changes the endpoint. An operator raises max workers in the RunPod console, to `SLOTS` in `enhance_plans.py` for enhance; through GraphQL, `saveEndpoint` replaces the whole endpoint, so every field read must be sent back. Enhance accepts jobs again at the next read, within 30 seconds when RunPod's API answers.
 
 ## PR order
 - A: recipe, plan route, price, policy (flag off).

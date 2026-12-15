@@ -9,6 +9,7 @@ from studio_platform.providers import runpod_endpoints
 from studio_platform.providers.runpod_endpoints import (
     READ_SECONDS,
     ZERO_READ_SECONDS,
+    ZERO_TRUST_SECONDS,
     read_workers_max,
     workers_max,
 )
@@ -119,6 +120,21 @@ class CacheTests(unittest.TestCase):
         # Known 0, then unreadable: still 0, and still the same episode.
         self.assertEqual(self.limit(zero_at + ZERO_READ_SECONDS), 0)
         self.assertEqual(self.since(), zero_at)
+        self.assertEqual(self.answers, [])
+
+    def test_a_zero_no_read_confirms_stops_refusing(self):
+        # A restored endpoint must not stay refused while RunPod's API cannot
+        # be read: the 0 lapses, /run is tried, and the episode is kept.
+        self.answers = [0, None, None, None, None, None, 0, 2]
+        self.assertEqual(self.limit(1000), 0)
+        for step in range(1, ZERO_TRUST_SECONDS // ZERO_READ_SECONDS + 1):
+            self.assertEqual(self.limit(1000 + step * ZERO_READ_SECONDS), 0)
+        lapsed = 1000 + ZERO_TRUST_SECONDS + ZERO_READ_SECONDS
+        self.assertIsNone(self.limit(lapsed))
+        self.assertEqual(self.since(), 1000)  # The alert's episode stays.
+        # A read that answers 0 again refuses again.
+        self.assertEqual(self.limit(lapsed + ZERO_READ_SECONDS), 0)
+        self.assertEqual(self.limit(lapsed + 2 * ZERO_READ_SECONDS), 2)
         self.assertEqual(self.answers, [])
 
 

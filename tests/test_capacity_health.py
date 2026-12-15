@@ -504,6 +504,15 @@ class HealthLedgerTests(LedgerCase):
                 "detail": "enhance",
             },
         )
+        # A restarted controller forgets when an endpoint went to 0. One left
+        # at 0 (staging parks its generation lane there) must not alert again
+        # at every restart: the stored episode continues.
+        clear()
+        self.assertEqual(sweep(0, 0), 0)
+        self.assertEqual(sweep(0, 0), 0)
+        # Seen above 0 by the new process and back at 0: a new episode.
+        self.assertEqual(sweep(3, 0), 0)
+        self.assertEqual(sweep(0, 0), 1)
         # A lane that is no longer configured, or was built without the read,
         # is not watched: enhance switched off, the serverless lane unwired.
         self.service.settings.enhance_enabled = False

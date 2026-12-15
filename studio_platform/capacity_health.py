@@ -514,6 +514,10 @@ def snapshot(service, connection, now):
 
     for lane, since in runpod_endpoints.zero_lanes():
         # A configured lane whose RunPod endpoint allows no workers (#1369).
+        if runpod_endpoints.restarted_at_zero(lane):
+            since = runpod_endpoints.resume(
+                lane, _endpoint_zero_since(connection, demand_key(tenant), lane)
+            )
         value = finding(
             runpod_endpoints.ALERT,
             demand_key(tenant),
@@ -664,6 +668,23 @@ def observe_registered(service):
                     .where(operator_nodes.c.intent_id == node["intent_id"])
                     .values(payload=payload)
                 )
+
+
+def _endpoint_zero_since(connection, resource, lane):
+    """`since` of the lane's newest stored endpoint-at-zero alert, or None."""
+    row = connection.execute(
+        select(outbox.c.payload)
+        .where(
+            outbox.c.event_type == "capacity.health_alert",
+            outbox.c.aggregate_id == resource,
+            outbox.c.payload["code"].as_string() == "capacity_serverless_endpoint_zero",
+            outbox.c.payload["detail"].as_string() == lane,
+        )
+        .order_by(outbox.c.created_at.desc())
+        .limit(1)
+    ).first()
+    since = row.payload.get("since") if row else None
+    return since if type(since) in (int, float) else None
 
 
 def _event(connection, tenant, value, now):
