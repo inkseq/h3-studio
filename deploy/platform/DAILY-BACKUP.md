@@ -30,7 +30,12 @@ again. The service runs the normal `daily` mode, with its verified local-retenti
 pass (owner 2026-11-02; the recovery window's `--daily-preserve` remains for manual
 use and skips that pass). Any unfinished
 prior intent blocks future prefixes until the original remote reconciliation
-workflow resolves it, or until a reviewed root attestation records it as failed. Do not delete intents or rerun a copy with a new prefix to
+workflow resolves it, or until a reviewed root attestation records it as failed.
+The capture-failure attestation (`business_backup_ack.py` without `--transfer`,
+[procedure](../../docs/BACKUP-FAILURE-ACK.md)) works on staging and production;
+each environment accepts only its own host and its own reviewed backup bucket,
+both fixed in `business_backup.py`. The upload-failure attestation (`--transfer`,
+below) is production only. Do not delete intents or rerun a copy with a new prefix to
 hide an unknown write. This file tracks backup operation outcomes, not tasks,
 GPU costs or business ownership. No application accounting is changed.
 

@@ -135,6 +135,7 @@ def sanitized_event(event, hint=None):
                 "capacity_start_failures_upstream",
                 "capacity_generate_failures_upstream",
                 "capacity_hosted_balance_low",
+                "capacity_serverless_endpoint_zero",
             }
             or type(tags.get("diagnosis")) is not str
             or tags["diagnosis"]
@@ -156,6 +157,7 @@ def sanitized_event(event, hint=None):
                 "generate_failures_upstream",
                 "hosted_balance_low",
                 "hosted_stopped",
+                "endpoint_scaled_to_zero",
             }
             or "detail" in tags
             and (

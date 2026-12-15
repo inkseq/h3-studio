@@ -25,6 +25,7 @@ import httpx
 
 from .dstack_capacity import DstackError
 from .providers.registry import RUNPOD_SERVERLESS
+from .providers.runpod_endpoints import SCALED_TO_ZERO
 from .dialout_capacity import (
     BOOT_ENV as BOOT_ENV,
     JOB_ID as JOB_ID,
@@ -98,9 +99,13 @@ class RunPodServerlessClient(DialoutCapacityClient):
     # none means no GPU the endpoint may use is free (#1272).
     NO_WORKER_SECONDS = 240
 
-    def __init__(self, config, project, *, http=None, clock=time.time):
+    def __init__(
+        self, config, project, *, http=None, clock=time.time, endpoint_limit=None
+    ):
         super().__init__(validate_config(config), project, clock=clock)
         self.http = http or httpx.Client(timeout=30, follow_redirects=False)
+        # (api_key, endpoint_id, now) -> the endpoint's workersMax or None.
+        self.endpoint_limit = endpoint_limit
 
     def _call(self, method, path, body=None):
         url = API + self.config["endpoint_id"] + path
@@ -168,6 +173,18 @@ class RunPodServerlessClient(DialoutCapacityClient):
         return self.config["endpoint_id"]
 
     def _launch(self, run_name, job, seconds):
+        if (
+            self.endpoint_limit is not None
+            and self.endpoint_limit(
+                self.config["api_key"], self.config["endpoint_id"], self.clock()
+            )
+            == 0
+        ):
+            # RunPod scaled the idle endpoint to 0 workers (#1369): no job is
+            # sent, the start is refused at once and the next lane is tried.
+            refusal = DstackError(SCALED_TO_ZERO)
+            refusal.nothing_sent = True
+            raise refusal
         return self._call(
             "POST",
             "/run",

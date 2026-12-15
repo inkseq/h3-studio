@@ -300,6 +300,7 @@ _NUMBER_CONTROLS = {
 _WORKER_CODES = frozenset(
     {
         'submission_rejected',
+        'serverless_endpoint_scaled_to_zero',
         'hosted_submission_not_found',
         'hosted_submission_never_accepted',
         'upstream_generation_failed',
@@ -412,6 +413,7 @@ def failure_stage(code):
         return 'validate_output'
     return {
         'upstream_generation_failed': 'generate',
+        'serverless_endpoint_scaled_to_zero': 'submission',
         'collection_failed': 'collect',
         'upload_failed': 'upload',
     }.get(code, 'unknown')

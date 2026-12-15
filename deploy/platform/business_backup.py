@@ -345,14 +345,25 @@ def capture_evidence(prior, *, acknowledged=False):
     return intent, evidence, stamps[1]
 
 
+# Generic (v2) capture acknowledgements: each environment's own reviewed backup bucket (#1098).
+CAPTURE_ACK_BUCKETS = {'production': 'sixnine-business-backup-829135631045-ap-southeast-1',
+    'staging': 'inkseq-business-backup-staging-829135631045-ap-southeast-1'}
+
+
+def capture_ack_target(config):
+    """One reviewed (environment, instance, bucket) triple; never a free-form bucket."""
+    environment = config.get('environment') if type(config) is dict else None
+    return (type(environment) is str and environment in CAPTURE_ACK_BUCKETS
+            and config.get('instance_id') == HOSTS[environment]
+            and type(config.get('target')) is dict
+            and config['target'].get('bucket') == CAPTURE_ACK_BUCKETS[environment])
+
+
 def reconciled_capture_v2(prior, day, config, value):
     """Read a separately adopted root attestation; never create or replay one."""
     require(datetime.strptime(day, '%Y-%m-%d').date().isoformat() == day and day > prior.name,
             'backup_failed_capture_day_refused')
-    require(config is not None and config.get('environment') == 'production'
-            and config.get('instance_id') == HOSTS['production']
-            and config.get('target', {}).get('bucket') == 'sixnine-business-backup-829135631045-ap-southeast-1',
-            'backup_failed_capture_host_refused')
+    require(capture_ack_target(config), 'backup_failed_capture_host_refused')
     require(stat.S_IMODE(protected(prior/FAILED_CAPTURE_ACK).stat().st_mode) == 0o600,
             'backup_capture_ack_not_private')
     intent, evidence, failed_at = capture_evidence(prior, acknowledged=True)

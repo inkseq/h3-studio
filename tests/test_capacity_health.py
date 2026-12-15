@@ -427,6 +427,99 @@ class HealthLedgerTests(LedgerCase):
             {"code": "capacity_hosted_balance_low", "diagnosis": "hosted_stopped"},
         )
 
+    def test_an_endpoint_scaled_to_zero_alerts_once_for_each_lane(self):
+        # #1369, 2026-12-12: RunPod had set every idle endpoint's workersMax to
+        # 0, the production enhance endpoint included, and nothing said so.
+        from studio_platform import enhance_backend
+        from studio_platform.providers import runpod_endpoints as endpoints
+
+        def clear():
+            endpoints._endpoints.clear()
+            endpoints._watched.clear()
+
+        clear()
+        self.addCleanup(clear)
+        limits = {}
+        lane = SimpleNamespace(
+            config={"api_key": "lane-key", "endpoint_id": "lane1"},
+            endpoint_limit=endpoints.workers_max,
+        )
+        self.service.settings.enhance_enabled = True
+        self.service.settings.data_dir = "/data"
+        self.service.capacity = SimpleNamespace(
+            client=SimpleNamespace(lanes={"runpod-serverless": lane})
+        )
+        for target in (
+            patch.object(
+                enhance_backend,
+                "load_config",
+                lambda path: enhance_backend.Config("enhance-key", "enhance1", 970),
+            ),
+            patch.object(
+                endpoints, "read_workers_max", lambda key, endpoint: limits[endpoint]
+            ),
+        ):
+            target.start()
+            self.addCleanup(target.stop)
+
+        def sweep(enhance, generation):
+            limits.update(enhance1=enhance, lane1=generation)
+            self.now += endpoints.READ_SECONDS
+            return check(self.service, NullTelemetry())["new_alerts"]
+
+        self.assertEqual(sweep(3, 2), 0)
+        self.assertEqual(sweep(0, 0), 2)  # Both in one sweep: one alert each.
+        self.assertEqual(sweep(0, 0), 0)  # The same episodes.
+        # An unreadable limit neither raises nor clears an alert.
+        self.assertEqual(sweep(None, None), 0)
+        self.assertEqual(
+            [name for name, _ in endpoints.zero_lanes()], ["enhance", "generation"]
+        )
+        self.assertEqual(sweep(3, 0), 0)  # Enhance restored by an operator.
+        self.assertEqual([name for name, _ in endpoints.zero_lanes()], ["generation"])
+        self.assertEqual(sweep(0, 0), 1)  # A new episode for enhance only.
+        alerts = [
+            row["payload"]
+            for row in self.events("capacity.health_alert")
+            if row["payload"]["code"] == "capacity_serverless_endpoint_zero"
+        ]
+        self.assertEqual(
+            [(alert["detail"], alert["diagnosis"]) for alert in alerts],
+            [
+                ("enhance", "endpoint_scaled_to_zero"),
+                ("generation", "endpoint_scaled_to_zero"),
+                ("enhance", "endpoint_scaled_to_zero"),
+            ],
+        )
+        for private in ("enhance1", "lane1", "enhance-key", "lane-key"):
+            self.assertNotIn(private, str(alerts))  # No id or key leaves.
+        client = Mock()
+        report_capacity_health(client, alerts[0])
+        clean = sanitized_event(client.capture_event.call_args.args[0])
+        self.assertEqual(
+            clean["tags"],
+            {
+                "code": "capacity_serverless_endpoint_zero",
+                "diagnosis": "endpoint_scaled_to_zero",
+                "detail": "enhance",
+            },
+        )
+        # A restarted controller forgets when an endpoint went to 0. One left
+        # at 0 (staging parks its generation lane there) must not alert again
+        # at every restart: the stored episode continues.
+        clear()
+        self.assertEqual(sweep(0, 0), 0)
+        self.assertEqual(sweep(0, 0), 0)
+        # Seen above 0 by the new process and back at 0: a new episode.
+        self.assertEqual(sweep(3, 0), 0)
+        self.assertEqual(sweep(0, 0), 1)
+        # A lane that is no longer configured, or was built without the read,
+        # is not watched: enhance switched off, the serverless lane unwired.
+        self.service.settings.enhance_enabled = False
+        lane.endpoint_limit = None
+        self.assertEqual(sweep(0, 0), 0)
+        self.assertEqual(endpoints.zero_lanes(), [])
+
     def test_queue_alert_is_deduplicated_without_mutating_job_or_hold(self):
         original = self.job()
         before = self.repo.get_job(self.scope, original["id"])

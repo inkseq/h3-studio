@@ -488,6 +488,7 @@ inventory.json
 !studio_platform/providers/balances.py
 !studio_platform/providers/http.py
 !studio_platform/providers/hosted_models.py
+!studio_platform/providers/runpod_endpoints.py
 !tests/test_provider_registry.py
 !tests/test_provider_balances.py
 !tests/test_vendor_http_contract.py
@@ -1237,3 +1238,7 @@ inventory.json
 !.gitleaks.toml
 !studio_platform/job_submission_reconcile.py
 !tests/test_hosted_submission_unknown.py
+
+# #1360 production change record: release notes and the live switch table
+!docs/RELEASES.md
+!docs/SWITCHES.md

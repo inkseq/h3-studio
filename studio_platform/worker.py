@@ -56,6 +56,7 @@ from .inference.protocol import (
     SubmissionUncertain,
     TAG as TAG,
     TASK,  # noqa: F401 -- public worker compatibility export
+    rejection_code,
     safe_failure_code,
 )
 
@@ -593,19 +594,14 @@ class WorkerRunner:
                 sender = submitted_as(self.backend, lease)
                 try:
                     task_id = self.backend.submit(prepared, tag)
-                except SubmissionRejected:
-                    self._generation_finish(
-                        lease, "failure", error_code="submission_rejected"
-                    )
+                except SubmissionRejected as error:
+                    code = rejection_code(error)  # A named refusal keeps its name.
+                    self._generation_finish(lease, "failure", error_code=code)
                     rerouted = self._reroute(job, lease, "submission_rejected")
                     if rerouted:
                         return rerouted
                     return self._fail(
-                        job,
-                        lease,
-                        "submission_rejected",
-                        actual_cost_microusd=0,
-                        upstream_stopped=True,
+                        job, lease, code, actual_cost_microusd=0, upstream_stopped=True
                     )
                 except Exception:
                     self._generation_note("submission_response_unknown")

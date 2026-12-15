@@ -113,7 +113,8 @@ class VendorHTTPContractTests(unittest.TestCase):
                         rejected = (
                             400 <= status < 500 and body == b"{}"
                             if vendor == "everyframe"
-                            else status in (400, 401, 403, 404)
+                            # 409: the endpoint allows no workers (#1369).
+                            else status in (400, 401, 403, 404, 409)
                         )
                         prepared = (
                             everyframe if vendor == "everyframe" else runpod

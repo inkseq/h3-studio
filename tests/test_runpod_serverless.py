@@ -99,6 +99,42 @@ class RunPodServerlessTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_an_endpoint_scaled_to_zero_refuses_the_start_without_a_job(self):
+        # #1369: RunPod sets an idle endpoint's workersMax to 0.
+        limits, asked = [0, 2, None], []
+
+        def limit(api_key, endpoint_id, now):
+            asked.append((api_key, endpoint_id))
+            return limits.pop(0)
+
+        client = RunPodServerlessClient(
+            self.config,
+            "inkseq-staging",
+            http=httpx.Client(transport=httpx.MockTransport(self.fake)),
+            endpoint_limit=limit,
+        )
+        with self.assertRaises(DstackError) as refused:
+            client.apply(spec())
+        self.assertEqual(str(refused.exception), "serverless_endpoint_scaled_to_zero")
+        self.assertEqual(self.fake.calls, [])  # No job was sent.
+        self.assertEqual(asked, [("k" * 32, "abc123")])
+        # Refused at once, like RunPod's own 409: the lane cools and the next
+        # one starts, instead of an unknown start that blocks demand (#1272).
+        run = client.get(run_name=RUN)
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["latest_job_submission"]["termination_reason"], "refused")
+        self.assertEqual(client.stop(RUN), {})
+        self.assertEqual(self.fake.calls, [])
+        # A limit above 0, and one that could not be read, both submit.
+        for name in ("1", "2"):
+            other = spec()
+            other["run_name"] = RUN[:-1] + name
+            self.assertEqual(client.apply(other)["status"], "provisioning")
+        self.assertEqual(
+            [call for call in self.fake.calls if call[1].endswith("/run")],
+            [("POST", "/v2/abc123/run")] * 2,
+        )
+
     def test_plan_offers_the_endpoint_only_for_its_gpu_and_price(self):
         offers = self.client.plan(spec())["job_plans"][0]["offers"]
         self.assertEqual([o["backend"] for o in offers], [BACKEND])
