@@ -422,12 +422,15 @@ def plan(event_name: str, event: dict, head: str, ref: str, root: Path) -> dict:
             result[gate] for gate in GATES
         ):
             pull = event.get("pull_request") or {}
-            # Bots (Dependabot, Renovate) never post local CI; GitHub tests them.
+            # Bots (Dependabot, Renovate) never post local CI, so nothing is waited
+            # for. Their pull requests follow the same rule as a person's: GitHub
+            # runs the suite only with the label. Five bot runs used 465 of the 506
+            # runner minutes of 2026-12-15; a bot update is tested when it is taken.
             bot = (pull.get("user") or {}).get("type") == "Bot"
             labels = {(label or {}).get("name") for label in pull.get("labels") or ()}
             if tested_locally((pull.get("head") or {}).get("sha"), wait=0 if bot else LOCAL_CI_WAIT_SECONDS):
                 result.update({gate: False for gate in GATES}, tested_locally=True)
-            elif not bot and GITHUB_TESTS_LABEL not in labels:
+            elif GITHUB_TESTS_LABEL not in labels:
                 # Tests run locally (tools/local_ci.sh), not on GitHub's machines.
                 raise ValueError("local_ci_required: run tools/local_ci.sh and push again "
                                  "(or add the ci:github label and re-run)")

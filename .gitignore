@@ -370,6 +370,7 @@ inventory.json
 !skills/inkseq/scripts/inkseq.py
 !tools/publish_aws_release.py
 !.github/workflows/archive-diagnostic.yml
+!.github/workflows/usage.yml
 !deploy/platform/runtime_secrets_aws.py
 !deploy/platform/fetch_release_s3.py
 !deploy/platform/aws_bootstrap.py
@@ -421,6 +422,7 @@ inventory.json
 !tools/release_contract.py
 !tools/ci_changes.py
 !tools/local_ci.py
+!tools/ci_usage.py
 !tools/local_ci.sh
 !tools/local_release.py
 !LOCAL-RELEASE.md

@@ -7,7 +7,8 @@
 - **Production: one check, one read-back.** Confirm no running job before a change and read the result back once. Approval is still needed only for: spend over USD 50, deleting user data, changing prices or charging users.
 - **A Claude-assigned task inside these limits is owner-authorized.** Execute Claude runbook steps without waiting for another owner confirmation.
 - **Tests run on our machine, not GitHub's.** Run `tools/local_ci.sh` before every push and fix what it finds. A changed limit or constant means every test and rule that pins it (owner, repeated 2026-11-02 and 2026-11-24).
-  - Enforcement: the pre-push hook refuses a commit with no passing run. Pull request CI fails a person's PR that lacks the `local-ci` status, unless it has the `ci:github` label.
+  - Enforcement: the pre-push hook refuses a commit with no passing run. Pull request CI fails any PR that lacks the `local-ci` status, a bot's included, unless it has the `ci:github` label. To take a Renovate or Dependabot update: check out its branch, run `tools/local_ci.sh`, post the result with `python tools/local_ci.py --report <sha>`, then re-run its failed check.
+  - Alarm: `.github/workflows/usage.yml` runs `tools/ci_usage.py` every day. Over 1,500 runner minutes in seven days it fails and opens an issue; find what started the runs before merging anything else. A normal week is a few hundred.
   - Never re-run or push to GitHub CI to debug. Heavy free CI got the org flagged on 2026-11-23.
 - **Smallest end-to-end first.** Prove any new feature/provider by hand once, then add integration, guards and tests. No large code before a working run.
 - **Short updates:** at most 5 lines (done / result / next). No receipt IDs or hashes unless something failed.
