@@ -1,0 +1,26 @@
+# Daily alarm for GitHub Actions usage. The organization was flagged on
+# 2026-11-23 after heavy free CI; this fails, and opens one issue, when the last
+# seven days used more runner minutes than the budget. About one minute a day.
+name: Actions usage budget
+on:
+  schedule:
+    - cron: '20 18 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: usage-budget
+  cancel-in-progress: true
+jobs:
+  usage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {contents: read, actions: read, issues: write}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Runner minutes of the last 7 days against the budget
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_usage.py --days 7 --budget 1500 --issue

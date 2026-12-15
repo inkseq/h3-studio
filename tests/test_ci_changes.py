@@ -128,14 +128,22 @@ class TestedInPullRequestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "^local_ci_required"):
             self.plan_pull_request(False, labels=["when:before-launch"])
 
-    def test_the_label_or_a_bot_author_lets_github_run_the_tests(self):
+    def test_only_the_label_lets_github_run_the_tests(self):
         result, _ = self.plan_pull_request(False, labels=[ci.GITHUB_TESTS_LABEL])
         self.assertTrue(result["python"])
         self.assertTrue(result["containers"])
         self.assertNotIn("tested_locally", result)
-        result, local = self.plan_pull_request(False, user_type="Bot")
+
+    def test_a_bot_pull_request_runs_no_suite_without_the_label(self):
+        with self.assertRaisesRegex(ValueError, "^local_ci_required"):
+            self.plan_pull_request(False, user_type="Bot")
+        result, local = self.plan_pull_request(
+            False, user_type="Bot", labels=[ci.GITHUB_TESTS_LABEL]
+        )
         self.assertTrue(result["python"])
         local.assert_called_once_with("e" * 40, wait=0)
+        result, _ = self.plan_pull_request(True, user_type="Bot")
+        self.assertFalse(any(result[gate] for gate in ci.GATES))
 
     def test_a_docs_only_pull_request_needs_no_local_ci(self):
         event = {"pull_request": {"base": {"sha": BASE}, "head": {"sha": "e" * 40}}}
