@@ -1238,3 +1238,7 @@ inventory.json
 !.gitleaks.toml
 !studio_platform/job_submission_reconcile.py
 !tests/test_hosted_submission_unknown.py
+
+# #1360 production change record: release notes and the live switch table
+!docs/RELEASES.md
+!docs/SWITCHES.md
