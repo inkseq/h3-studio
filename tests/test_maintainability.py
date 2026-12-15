@@ -1,10 +1,12 @@
 """Ratchets must catch regression even when a PR raises its baseline numbers."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tools.check_maintainability import (
     compare,
@@ -16,6 +18,14 @@ from tools.check_maintainability import (
 
 
 class RatchetTests(unittest.TestCase):
+    def setUp(self):
+        # git exports GIT_DIR to hooks. A fixture repository that inherits it
+        # commits into the caller's repository instead of its temporary one.
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        patcher = patch.dict(os.environ, clean, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_rule_increase_cannot_be_hidden_by_editing_baseline(self):
         before = snapshot({"C901": 2, "F401": 0}, {})
         after = snapshot({"C901": 3, "F401": 1}, {})

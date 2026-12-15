@@ -3,6 +3,7 @@
 from pathlib import Path
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -881,6 +882,14 @@ class DispatchTests(unittest.TestCase):
 
 
 class LocalGitDiffTests(unittest.TestCase):
+    def setUp(self):
+        # git exports GIT_DIR to hooks. A fixture repository that inherits it
+        # commits into the caller's repository instead of its temporary one.
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        patcher = patch.dict(os.environ, clean, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_renaming_critical_file_cannot_hide_old_path(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
