@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Runtime pins only (upstream commits and image digests). Dependabot keeps Python packages and GitHub Actions. Runtime updates are never automerged: they need a frame-checked staging acceptance (docs/EXPERIMENTS.md).",
+  "description": "Runtime pins only (upstream commits and image digests). Dependabot keeps Python packages and GitHub Actions. Runtime updates are never automerged: they need a frame-checked staging acceptance (docs/EXPERIMENTS.md). Branches are rebased only on a conflict, so a merge to main does not start a full CI run for every open update.",
   "extends": [
     "config:recommended",
     ":dependencyDashboard"
@@ -14,6 +14,7 @@
     "custom.regex"
   ],
   "automerge": false,
+  "rebaseWhen": "conflicted",
   "labels": [
     "dependencies",
     "runtime"
