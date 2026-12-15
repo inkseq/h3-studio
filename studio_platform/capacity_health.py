@@ -510,6 +510,20 @@ def snapshot(service, connection, now):
         findings.append(
             finding("capacity_hosted_balance_low", demand_key(tenant), *low)
         )
+    from .providers import runpod_endpoints
+
+    for lane, since in runpod_endpoints.zero_lanes():
+        # A configured lane whose RunPod endpoint allows no workers (#1369).
+        value = finding(
+            runpod_endpoints.ALERT,
+            demand_key(tenant),
+            since,
+            runpod_endpoints.DIAGNOSIS,
+            detail=lane,
+        )
+        # Two lanes can read 0 in the same sweep: one episode for each.
+        value["episode"] = request_hash({**value, "episode": None})
+        findings.append(value)
     for value in findings:
         if value["code"] == "capacity_paid_idle_queue":
             reason = top_refusal(connection, value["resource_id"], now)
@@ -713,7 +727,11 @@ def record(service, value, *, policy_version=None):
                 },
             )
             return payload
-        if code in ("capacity_start_blocked", "capacity_hosted_balance_low"):
+        if code in (
+            "capacity_start_blocked",
+            "capacity_hosted_balance_low",
+            "capacity_serverless_endpoint_zero",
+        ):
             # One alert per episode; the resource is the demand stream.
             previous = connection.execute(
                 select(outbox.c.id)
@@ -877,6 +895,14 @@ def check(service, telemetry, reporter=None):
         from .scheduling.rebind import refresh_balance
 
         refresh_balance(service.settings, service.repo.clock())
+    except Exception:
+        pass
+    try:
+        # RunPod sets an idle endpoint's workersMax to 0 and nothing sent
+        # there starts; read each configured lane's own limit (#1369).
+        from .providers import runpod_endpoints
+
+        runpod_endpoints.refresh(service, service.repo.clock())
     except Exception:
         pass
     with service.repo.engine.connect() as connection:

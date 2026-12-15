@@ -753,12 +753,17 @@ def from_environment(repo, settings, *, readiness=None):
         lanes = []
         if "serverless_file" in config:
             # RunPod Serverless dial-out jobs beside dstack (#859).
+            from .providers.runpod_endpoints import workers_max
             from .runpod_serverless import RunPodServerlessClient
 
             serverless = json.loads(
                 _protected_read(config.pop("serverless_file"), maximum=16384)
             )
-            lanes.append(RunPodServerlessClient(serverless, config["project"]))
+            lanes.append(
+                RunPodServerlessClient(
+                    serverless, config["project"], endpoint_limit=workers_max
+                )
+            )
         if "modal_dialout_file" in config:
             # Modal sandboxes running the same dial-out worker (#859).
             from .modal_dialout import ModalDialoutClient

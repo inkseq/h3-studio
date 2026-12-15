@@ -58,6 +58,17 @@ class SubmissionRejected(BackendError):
     pass
 
 
+# Refusals an adapter may name on the failed job; any other message stays
+# inside the adapter and the job reads "submission_rejected".
+REJECTION_CODES = frozenset({"serverless_endpoint_scaled_to_zero"})
+
+
+def rejection_code(error):
+    code = error.args[0] if error.args else None
+    known = type(code) is str and code in REJECTION_CODES
+    return code if known else "submission_rejected"
+
+
 @dataclass(frozen=True)
 class Outcome:
     state: str

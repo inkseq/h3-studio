@@ -53,6 +53,7 @@ The serverless lane (order step 6) rents through RunPod Serverless instead of ds
   - A private journal binds each run name to its run id, job id and exact spec. A job whose id was never journaled reads as unknown, never absent. A terminal status is journaled once, because RunPod expires job status.
   - `RoutedClient` sends `backend: "runpod-serverless"` runs there and everything else to dstack.
   - It is enabled by the operator config key `serverless_file`, a protected JSON file.
+  - RunPod sets an idle endpoint's `workersMax` to 0 after a week without requests. `apply` reads the limit first and at 0 refuses the start with `serverless_endpoint_scaled_to_zero` without sending a job, so the lane cools and the next one starts; the health sweep raises `capacity_serverless_endpoint_zero` once (#1369, docs/ENHANCE.md).
 - **Worker.** The endpoint template runs the same pinned WanGP image. Its start command installs the pinned RunPod SDK and runs `deploy/runpod-serverless/handler.py`. Each job input is the run spec's single boot command plus its three boot variables, and the handler refuses anything else. The job lives until the controller cancels it.
 - **Endpoint.** `tools/runpod_serverless_endpoint.py`:
   - scales to zero (workersMin 0) and requires a CUDA 13 driver (`minCudaVersion: 13.0`) for the cu130 image;

@@ -55,7 +55,7 @@ def job(tier="2k"):
 
 
 class EnhanceBackendTests(unittest.TestCase):
-    def backend(self, responses, store=None):
+    def backend(self, responses, store=None, endpoint_limit=None):
         self.requests = []
 
         def handle(request):
@@ -66,7 +66,10 @@ class EnhanceBackendTests(unittest.TestCase):
             return httpx.Response(status, json=payload)
 
         backend = RunPodEnhanceBackend(
-            store or Store(), "/unused", transport=httpx.MockTransport(handle)
+            store or Store(),
+            "/unused",
+            transport=httpx.MockTransport(handle),
+            endpoint_limit=endpoint_limit,
         )
         backend._config = Config("key-1", "endpoint1", 970)
         return backend
@@ -123,9 +126,46 @@ class EnhanceBackendTests(unittest.TestCase):
             backend.prepare(job(), "attempt-1", None, lambda: None)
         self.assertEqual(self.requests, [])
 
+    def test_an_endpoint_scaled_to_zero_is_refused_before_any_run(self):
+        # #1369: RunPod set every idle endpoint's workersMax to 0; the next
+        # enhance was accepted and never started.
+        asked = []
+
+        def limit(api_key, endpoint_id, now):
+            asked.append((api_key, endpoint_id))
+            return self.limit
+
+        self.limit = 0
+        backend = self.backend([], endpoint_limit=limit)
+        prepared = backend.prepare(job(), "attempt-1", None, lambda: None)
+        with self.assertRaises(SubmissionRejected) as refused:
+            backend.submit(prepared, "attempt-1")
+        self.assertEqual(
+            refused.exception.args, ("serverless_endpoint_scaled_to_zero",)
+        )
+        self.assertEqual(self.requests, [])  # No job was sent.
+        self.assertEqual(asked, [("key-1", "endpoint1")])
+        # A limit above 0, and one that could not be read, both submit.
+        for self.limit in (3, None):
+            backend = self.backend(
+                [(200, {"id": "job-1", "status": "IN_QUEUE"})], endpoint_limit=limit
+            )
+            prepared = backend.prepare(job(), "attempt-1", None, lambda: None)
+            self.assertEqual(backend.submit(prepared, "attempt-1"), "job-1")
+            self.assertEqual(len(self.requests), 1)
+
+    def test_the_fleet_backend_reads_the_endpoint_limit(self):
+        from studio_platform.providers.runpod_endpoints import workers_max
+
+        made = enhance_backend.create(Store(), SimpleNamespace(data_dir="/data"))
+        self.assertIs(made.endpoint_limit, workers_max)
+        made.close()
+
     def test_run_answers(self):
         cases = [
             ((401, {}), SubmissionRejected),
+            # RunPod's answer when the endpoint allows no workers (#1272).
+            ((409, {}), SubmissionRejected),
             ((500, {}), SubmissionUncertain),
             ((200, {"status": "IN_QUEUE"}), SubmissionUncertain),
             ((0, httpx.ReadTimeout("lost")), SubmissionUncertain),

@@ -11,12 +11,17 @@ reconcile stays unknown for the existing recovery path.
 Credentials: `runtime-secrets/runpod-enhance.json` in the data volume, installed
 by the host from SSM, root-owned 0440, like langfuse.json:
 `{"api_key": ..., "endpoint_id": ..., "rate_microusd_per_s": 970}`.
+
+RunPod sets an idle endpoint's `workersMax` to 0 (#1369). `submit` refuses
+before `/run` while the endpoint's last read says 0, and counts RunPod's own 409
+as a refusal, so the job fails at no cost instead of waiting unsubmitted.
 """
 
 import json
 import math
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,6 +38,7 @@ from .inference.protocol import (
 from .media import ffmpeg
 from .protected_config import read_protected_json
 from .providers.http import VendorHTTP
+from .providers.runpod_endpoints import SCALED_TO_ZERO, workers_max
 
 API = "https://api.runpod.ai/v2/"
 FILENAME = "runpod-enhance.json"
@@ -118,9 +124,18 @@ class RunPodEnhanceBackend:
     kind = BACKEND
 
     def __init__(
-        self, store, config_file, *, enabled=True, transport=None, slot_key=None
+        self,
+        store,
+        config_file,
+        *,
+        enabled=True,
+        transport=None,
+        slot_key=None,
+        endpoint_limit=None,
     ):
         self.store, self.config_file, self.enabled = store, Path(config_file), enabled
+        # (api_key, endpoint_id, now) -> the endpoint's workersMax or None.
+        self.endpoint_limit = endpoint_limit
         self.slot_key = slot_key or "runpod-" + CONFIGURATION
         self._http, self._config = VendorHTTP(timeout=30, transport=transport), None
         self.cost_resolver = self._cost
@@ -215,12 +230,23 @@ class RunPodEnhanceBackend:
     def submit(self, prepared, tag):
         if not isinstance(prepared, Prepared) or prepared.tag != tag:
             raise BackendError("enhance_prepared_identity_mismatch")
+        config = self.config()
+        if (
+            self.endpoint_limit is not None
+            and self.endpoint_limit(config.api_key, config.endpoint_id, time.time())
+            == 0
+        ):
+            # RunPod runs nothing on an endpoint it scaled to 0, so no job is
+            # sent: the attempt fails now and its hold is released (#1369).
+            print("runpod_enhance_" + SCALED_TO_ZERO, flush=True)
+            raise SubmissionRejected(SCALED_TO_ZERO)
         try:
             status, data = self._call("POST", "/run", json.loads(prepared.body))
         except BackendError:
             raise SubmissionUncertain("runpod_enhance_run_unknown") from None
-        if status in (400, 401, 403, 404):
+        if status in (400, 401, 403, 404, 409):
             # Refused before a job exists: nothing runs and nothing is billed.
+            # 409 is RunPod's answer when the endpoint allows no workers (#1272).
             raise SubmissionRejected("runpod_enhance_run_refused")
         task_id = (data or {}).get("id")
         if not isinstance(task_id, str) or not ID.fullmatch(task_id):
@@ -327,4 +353,6 @@ class RunPodEnhanceBackend:
 def create(store, settings, *, slot_key=None):
     """The fleet's backend: credentials from the host-installed runtime secret."""
     path = Path(settings.data_dir) / "runtime-secrets" / FILENAME
-    return RunPodEnhanceBackend(store, path, slot_key=slot_key)
+    return RunPodEnhanceBackend(
+        store, path, slot_key=slot_key, endpoint_limit=workers_max
+    )

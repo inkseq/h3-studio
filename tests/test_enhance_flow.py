@@ -24,6 +24,7 @@ from studio_platform.enhance_plans import (
     POOL,
     compile_enhance,
 )
+from studio_platform.queue import TaskQueue
 from studio_platform.repository import Repository, Scope
 from studio_platform.storage import LocalObjectStore, ObjectNotFound, SecretURL
 from studio_platform.worker import WorkerRunner
@@ -73,7 +74,7 @@ class EnhanceFlowTests(unittest.TestCase):
         self.addCleanup(self.repo.close)
         self.repo.create_schema()
 
-    def run_job(self, tier, size, statuses):
+    def run_job(self, tier, size, statuses, endpoint_limit=None):
         draft = self.store.put("owners/o/assets/a/take.mp4", io.BytesIO(b"draft"))
         stored = {"key": draft.key, "size_bytes": draft.size_bytes, "sha256": None}
         compiled, display = compile_enhance(
@@ -108,7 +109,10 @@ class EnhanceFlowTests(unittest.TestCase):
             return httpx.Response(200, json={"id": "rp-1", **statuses.pop(0)})
 
         backend = RunPodEnhanceBackend(
-            self.store, "/unused", transport=httpx.MockTransport(runpod)
+            self.store,
+            "/unused",
+            transport=httpx.MockTransport(runpod),
+            endpoint_limit=endpoint_limit,
         )
         backend._config = Config("key", "endpoint1", 1000)
         runner = WorkerRunner(
@@ -155,6 +159,25 @@ class EnhanceFlowTests(unittest.TestCase):
         self.assertTrue(self.store.deleted[0].startswith("enhance-tmp/"))
         with self.assertRaises(ObjectNotFound):
             self.store.stat(self.store.deleted[0])
+
+    def test_an_endpoint_scaled_to_zero_fails_the_job_at_once_at_no_cost(self):
+        # #1369: accepted, never started, credits held. Now no job is sent and
+        # the attempt settles at zero in the turn that would have submitted.
+        job, _, calls, _ = self.run_job(
+            "1080p", "1920x1080", [], endpoint_limit=lambda key, endpoint, now: 0
+        )
+        self.assertEqual(
+            (job["status"], job["error_code"]),
+            ("failed", "serverless_endpoint_scaled_to_zero"),
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(job["result"]["actual_cost_microusd"], 0)
+        self.assertEqual(job["result"]["billing_status"], "settled")
+        scope = Scope("tenant", "owner", "project-1")
+        attempt = TaskQueue(self.repo).get_attempt(scope, job["id"])
+        self.assertEqual(
+            (attempt["status"], attempt["actual_cost_microusd"]), ("failed", 0)
+        )
 
     def test_wrong_size_output_fails_without_a_second_run(self):
         done = {"status": "COMPLETED", "output": {"uploaded": True}}
