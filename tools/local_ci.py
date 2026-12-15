@@ -136,16 +136,29 @@ def free_port():
 class Postgres:
     """One throwaway PostgreSQL 17 container with CI's pg_dump/pg_restore wrappers."""
 
+    dir = None
+
     def __enter__(self):
-        self.port = free_port()
-        self.name = f"inkseq-local-ci-pg-{os.getpid()}-{self.port}"
-        subprocess.run(
-            ["docker", "run", "-d", "--rm", "--name", self.name,
-             "-e", f"POSTGRES_DB={DB}", "-e", f"POSTGRES_USER={DB}",
-             "-e", f"POSTGRES_PASSWORD={DB_PASSWORD}",
-             "-p", f"127.0.0.1:{self.port}:5432", POSTGRES_IMAGE],
-            check=True, capture_output=True,
-        )
+        # The port is free when asked and can be taken before docker binds it
+        # (a test in another shard, another container), so a refused start is
+        # tried again on a new port before the gate fails.
+        for _ in range(3):
+            self.port = free_port()
+            self.name = f"inkseq-local-ci-pg-{os.getpid()}-{self.port}"
+            started = subprocess.run(
+                ["docker", "run", "-d", "--rm", "--name", self.name,
+                 "-e", f"POSTGRES_DB={DB}", "-e", f"POSTGRES_USER={DB}",
+                 "-e", f"POSTGRES_PASSWORD={DB_PASSWORD}",
+                 "-p", f"127.0.0.1:{self.port}:5432", POSTGRES_IMAGE],
+                capture_output=True, text=True,
+            )
+            if started.returncode == 0:
+                break
+            subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
+        else:
+            raise RuntimeError(
+                f"local PostgreSQL did not start: {started.stderr.strip()[-300:]}"
+            )
         for _ in range(60):
             ready = subprocess.run(
                 ["docker", "exec", self.name, "pg_isready", "-U", DB, "-d", DB],
@@ -177,7 +190,8 @@ class Postgres:
 
     def __exit__(self, *_):
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
-        self.dir.cleanup()
+        if self.dir:  # absent when the container never started
+            self.dir.cleanup()
 
 
 # Same behaviour as the wrappers ci.yml writes: the container's own PG17 client,
