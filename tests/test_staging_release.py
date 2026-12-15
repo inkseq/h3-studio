@@ -699,7 +699,12 @@ class MainAndRehearsalTests(unittest.TestCase):
                 self.assertEqual(result['action'], action)
                 pr = ci_changes.plan(
                     'pull_request',
-                    {'pull_request': {'base': {'sha': 'b' * 40}}},
+                    {
+                        'pull_request': {
+                            'base': {'sha': 'b' * 40},
+                            'labels': [{'name': ci_changes.GITHUB_TESTS_LABEL}],
+                        }
+                    },
                     COMMIT,
                     'refs/pull/9/merge',
                     Path('.'),

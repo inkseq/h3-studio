@@ -74,6 +74,8 @@ ERROR_CODES = (
             "cancel_requested",
             "submission_rejected",
             "submission_needs_reconciliation",
+            "hosted_submission_not_found",
+            "hosted_submission_never_accepted",
             "upstream_status_unknown",
             "capacity_no_progress",
             "capacity_runtime_exceeded",

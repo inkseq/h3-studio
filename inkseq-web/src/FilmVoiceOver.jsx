@@ -28,7 +28,7 @@ export default function FilmVoiceOver({ speech, cast, onMade, onClose }) {
     staleTime: 600000,
     retry: false,
   });
-  const { people, voices } = voiceOverChoices(cast, data?.voices || []);
+  const { people, voices } = voiceOverChoices(cast, data?.voices || [], language);
   const [voiceId, setVoiceId] = useState(''),
     [text, setText] = useState(''),
     [direction, setDirection] = useState('calm'),
@@ -55,8 +55,10 @@ export default function FilmVoiceOver({ speech, cast, onMade, onClose }) {
     };
   }, [speech, script, chosen, direction, language]);
   // A new script or voice is a new line; the same one after a failure retries the same request.
+  // The message was about the old line, so it goes too.
   useEffect(() => {
     request.current = null;
+    setFailed('');
   }, [script, chosen, direction]);
   const make = async () => {
     setBusy(true);
@@ -136,9 +138,10 @@ export default function FilmVoiceOver({ speech, cast, onMade, onClose }) {
           <CreditUsageBar credits={credits} balance={balance} />
         </>
       )}
-      {/* Always present, so a message never moves the buttons. */}
+      {/* Always present, so a message never moves the buttons; empty, it draws nothing
+          (ui/dialog.css). */}
       <p className="sb-confirm-note" role="alert">
-        {failed ? t(failed) : ' '}
+        {failed ? t(failed) : null}
       </p>
       <DialogActions>
         <Button onClick={onClose} disabled={busy}>

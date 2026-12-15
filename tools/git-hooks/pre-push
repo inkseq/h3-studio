@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Fast CI gates before every push (seconds, not minutes). The full suite runs
+# with tools/local_ci.sh before a PR is opened. Install once per checkout:
+#   git config core.hooksPath tools/git-hooks
+# Skip in an emergency with: git push --no-verify
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+# git exports GIT_DIR and friends to hooks. Anything below that creates a
+# repository of its own (test fixtures) would write into this one instead.
+unset $(git rev-parse --local-env-vars)
+base=$(git merge-base origin/main HEAD)
+uv="uv run --quiet --no-project"
+ruff="$uv --with ruff==0.17.0"
+echo "pre-push: format, maintainability ratchet, change classifier"
+$ruff ruff format --check . >/dev/null || { echo "pre-push: run ruff format"; exit 1; }
+$ruff python tools/check_maintainability.py --base-ref "$base" >/dev/null \
+  || { echo "pre-push: maintainability ratchet failed"; exit 1; }
+PYTHONPATH=tests $ruff python -m unittest -q test_ci_changes test_ci_test_shards 2>/dev/null \
+  || { echo "pre-push: change classifier tests failed"; exit 1; }
+
+# A pushed commit that needs any test gate must have passed tools/local_ci.sh.
+# GitHub does not run those tests for people's pull requests. Once the push
+# lands, the `local-ci` status is posted in the background so the PR goes green.
+while read -r _ sha _ _; do
+  case $sha in *[!0]*) ;; *) continue ;; esac  # branch deletion
+  $uv python tools/local_ci.py --check "$sha" || exit 1
+  if [ -f "local-ci/${sha:0:12}.json" ]; then
+    mkdir -p local-ci
+    nohup $uv python tools/local_ci.py --report "$sha" --wait 120 \
+      </dev/null >>local-ci/report.log 2>&1 &
+    echo "pre-push: local CI passed ${sha:0:12}; posting its status after the push"
+  fi
+done

@@ -468,6 +468,7 @@ class Guided:
         *,
         create=False,
         receipt_channel=None,
+        guard=None,
     ):
         receipt_key(key, receipt_channel, create=create)
         fingerprint = request_hash(
@@ -660,6 +661,9 @@ class Guided:
                             receipt["response"],
                         )
                         return receipt["response"]
+                if guard is not None:
+                    # Under the owner fence: a check that must hold when this commits.
+                    guard(conn)
                 if create:
                     if row:
                         raise Conflict("document_version_conflict")

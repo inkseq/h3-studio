@@ -123,6 +123,14 @@ select {
   color: var(--bad, var(--bad));
   font-size: 13px;
 }
+/* A message line kept in the dialog so the buttons never move: with nothing to say it holds
+   its line and draws no empty callout. */
+:root dialog.qc-dialog .sb-confirm-note[role='alert']:empty {
+  visibility: hidden;
+}
+:root dialog.qc-dialog .sb-confirm-note[role='alert']:empty::before {
+  content: '\00a0';
+}
 :root dialog.qc-dialog [role='status'] {
   color: var(--ink-2);
 }

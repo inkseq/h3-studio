@@ -29,15 +29,20 @@ export function shownVoices(voices, { gender = '', age = '' } = {}, chosenId = '
 export const voiceSpeaks = (voices, id) =>
   !!id && voices.find((voice) => voice.id === id)?.speaks !== false;
 
-/** The voices to offer: the story's own characters first, then the catalog, each id once. */
-export function voiceOverChoices(cast = [], catalog = []) {
-  const known = new Set(catalog.map((voice) => voice.id));
+/**
+ * The voices to offer: the story's own characters first, then the catalog, each id once. Only
+ * voices that can speak a line are offered (a designed voice is a sample only), and a catalog
+ * voice shows its name in the page's language.
+ */
+export function voiceOverChoices(cast = [], catalog = [], language = 'en') {
+  const speaking = catalog.filter((voice) => voice.speaks !== false);
+  const known = new Set(speaking.map((voice) => voice.id));
   const seen = new Set();
   const people = cast
     .filter((c) => c.voiceId && known.has(c.voiceId) && !seen.has(c.voiceId) && seen.add(c.voiceId))
     .map((c) => ({ id: c.voiceId, label: c.name }));
-  const voices = catalog
+  const voices = speaking
     .filter((voice) => !seen.has(voice.id))
-    .map((voice) => ({ id: voice.id, label: voice.name }));
+    .map((voice) => ({ id: voice.id, label: voice.name?.[language] || voice.id }));
   return { people, voices };
 }

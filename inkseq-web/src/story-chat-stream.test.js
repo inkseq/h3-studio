@@ -177,6 +177,33 @@ test('a dropped stream waits for the stored turn instead of asking the model aga
   );
 });
 
+test('a turn the server still holds is read for, not sent again', async () => {
+  const wait = async () => {};
+  const api = fakeApi(
+    () => {
+      throw Object.assign(new Error('in progress'), {
+        status: 409,
+        detail: { detail: { code: 'story_chat_turn_in_progress', retry_after: 3 } },
+      });
+    },
+    { stored: (calls) => calls.length >= 4 },
+  );
+  const value = await sendTurn(api, '/v1/story-chats/p1', body, { wait });
+  assert.deepEqual(value, { messages: [{ turn_id: 'turn-9' }] });
+  assert.deepEqual(
+    api.calls.filter((call) => call.method === 'POST').map((call) => call.path),
+    ['/v1/story-chats/p1/turns/stream'],
+  );
+  // Other conflicts are still refusals.
+  const other = fakeApi(() => {
+    throw Object.assign(new Error('conflict'), {
+      status: 409,
+      detail: { detail: { code: 'document_version_conflict' } },
+    });
+  });
+  await assert.rejects(sendTurn(other, '/v1/story-chats/p1', body), /conflict/);
+});
+
 test('unknown turns are reconciled with reads and never reposted after the wait expires', async () => {
   for (const response of [
     () => streamResponse([], { fail: true }),

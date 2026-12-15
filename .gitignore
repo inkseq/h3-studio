@@ -420,6 +420,12 @@ inventory.json
 !studio_platform/frontend.py
 !tools/release_contract.py
 !tools/ci_changes.py
+!tools/local_ci.py
+!tools/local_ci.sh
+!tools/local_release.py
+!LOCAL-RELEASE.md
+!tools/git-hooks/
+!tools/git-hooks/pre-push
 !tools/ci_change_scope.py
 !tools/prepare_release.py
 !tools/run_local_preview.py
@@ -794,6 +800,8 @@ inventory.json
 !studio_platform/starter_pictures/*.webp
 !studio_platform/story_chat_undo.py
 !studio_platform/story_chat_stream.py
+!studio_platform/story_chat_claim.py
+!tests/test_story_chat_claim.py
 !tests/test_story_chat_images.py
 !tests/test_story_chat_photos.py
 !tests/test_story_chat_image_credits.py
@@ -815,6 +823,7 @@ inventory.json
 !tests/test_settlement_recovery.py
 !docs/SETTLEMENT-RECOVERY.md
 !studio_platform/invoice_checks.py
+!studio_platform/invoice_checks_retention.py
 
 # Managed prototype view snapshot (source-manifest constrained)
 !inkseq-web/src/v2/
@@ -1218,7 +1227,11 @@ inventory.json
 !studio_platform/speech_requests.py
 !tests/test_speech_credit_core.py
 !tests/test_speech_billing.py
+!studio_platform/service_credits_recovery.py
+!tests/test_service_credits_recovery.py
 !studio_platform/spending_by_provider.py
 !studio_platform/payment_revenue.py
 !tests/test_admin_money.py
 !.gitleaks.toml
+!studio_platform/job_submission_reconcile.py
+!tests/test_hosted_submission_unknown.py

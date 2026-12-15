@@ -29,7 +29,8 @@ def events(text):
 class StreamingModel(ScriptedModel):
     """Feeds the plan to on_text in small pieces, like the real adapter."""
 
-    def generate_stream(self, *args, on_text=None, **kwargs):
+    def generate_stream(self, *args, on_text=None, deadline=None, **kwargs):
+        self.deadlines = getattr(self, "deadlines", []) + [deadline]
         result = self.generate(*args, **kwargs)
         for end in range(8, len(result["text"]) + 8, 8):
             on_text(result["text"][:end])

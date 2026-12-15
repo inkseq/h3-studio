@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 import urllib.request
 
 if __package__:
@@ -72,6 +73,14 @@ REPOSITORY = "inkseq/h3-studio"
 WORKFLOW_PATH = ".github/workflows/ci.yml"
 MAX_RUN_PAGES = 3
 RUNS_PER_PAGE = 10
+# tools/local_ci.py posts this commit status after every selected gate passed on
+# a clean commit. Only accounts with write access can set commit statuses.
+LOCAL_CI_CONTEXT = "local-ci"
+LOCAL_CI_WAIT_SECONDS = 180
+LOCAL_CI_POLL_SECONDS = 15
+# Escape hatch: this label lets GitHub run the tests for a person's pull request.
+GITHUB_TESTS_LABEL = "ci:github"
+API_PREFIXES = ("/actions/", "/commits/", "/git/commits/")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -80,14 +89,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def github_json(path):
-    """Read only fixed-repository Actions metadata; never log the runner token."""
+    """Read only fixed-repository Actions/commit metadata; never log the runner token."""
     token = os.environ.get("GITHUB_TOKEN", "")
     if (
         os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
         or not token
         or len(token) > 4096
         or any(ord(c) < 33 for c in token)
-        or not path.startswith("/repos/" + REPOSITORY + "/actions/")
+        or not any(path.startswith("/repos/" + REPOSITORY + p) for p in API_PREFIXES)
     ):
         raise ValueError("staging_baseline_unavailable")
     url = "https://api.github.com" + path
@@ -105,34 +114,76 @@ def github_json(path):
         if len(raw) > 2 * 1024**2:
             raise ValueError()
         value = json.loads(raw)
-        if not isinstance(value, dict):
+        if not isinstance(value, (dict, list)):
             raise ValueError()
         return value
     except Exception:
         raise ValueError("staging_baseline_unavailable") from None
 
 
+def passed_locally(sha, *, read_json=None):
+    """Whether tools/local_ci.py reported this exact commit green."""
+    value = (read_json or github_json)("/repos/" + REPOSITORY + "/commits/" + sha + "/status")
+    statuses = value.get("statuses") if isinstance(value, dict) else None
+    return value.get("sha") == sha and isinstance(statuses, list) and any(
+        isinstance(s, dict) and s.get("context") == LOCAL_CI_CONTEXT and s.get("state") == "success"
+        for s in statuses
+    )
+
+
+def tested_locally(head, *, wait=0, read_json=None, sleep=time.sleep):
+    """A pull request head that local CI passed; waits briefly for the status
+    posted right after the push. Any doubt returns False and the tests run."""
+    if not isinstance(head, str) or not SHA.fullmatch(head):
+        return False
+    waited = 0
+    while True:
+        try:
+            if passed_locally(head, read_json=read_json):
+                return True
+        except (ValueError, TypeError, AttributeError, OSError):
+            return False
+        if waited >= wait:
+            return False
+        sleep(LOCAL_CI_POLL_SECONDS)
+        waited += LOCAL_CI_POLL_SECONDS
+
+
 def tested_in_pull_request(root, head, *, read_json=None):
-    """Whether this repository's CI already passed a pull request on this exact tree.
+    """Whether this exact tree already passed: in this repository's pull request
+    CI, or in local CI on the head of the pull request this commit merged.
 
     Branch protection requires an up-to-date branch, so a squash merge has the
     tree its pull request tested. Any doubt returns False and the tests run.
     """
+    read_json = read_json or github_json
     try:
         tree = subprocess.check_output(
             ["git", "rev-parse", head + "^{tree}"], cwd=root, stderr=subprocess.DEVNULL
         ).decode().strip()
-        runs = (read_json or github_json)(
+        runs = read_json(
             "/repos/" + REPOSITORY + "/actions/runs?event=pull_request&status=success&per_page=50"
         ).get("workflow_runs")
-        return any(
+        if any(
             run.get("path") == ".github/workflows/ci.yml"
             and run.get("conclusion") == "success"
             and (run.get("head_repository") or {}).get("full_name") == REPOSITORY
             and (run.get("head_commit") or {}).get("tree_id") == tree
             for run in runs
-        )
-    except (ValueError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
+        ):
+            return True
+        pulls = read_json("/repos/" + REPOSITORY + "/commits/" + head + "/pulls")
+        for pull in pulls[:10] if isinstance(pulls, list) else ():
+            pr_head = pull["head"]["sha"]
+            if (
+                pull["head"]["repo"]["full_name"] == REPOSITORY
+                and SHA.fullmatch(pr_head)
+                and read_json("/repos/" + REPOSITORY + "/git/commits/" + pr_head)["tree"]["sha"] == tree
+                and passed_locally(pr_head, read_json=read_json)
+            ):
+                return True
+        return False
+    except (ValueError, TypeError, AttributeError, KeyError, OSError, subprocess.SubprocessError):
         return False
 
 
@@ -348,6 +399,9 @@ def plan(event_name: str, event: dict, head: str, ref: str, root: Path) -> dict:
         result = selection([], reason="independently-approved-deployment")
     elif action == "prepare-frontend":
         result = selection({"frontend"}, reason="independent-frontend-artifact-contract")
+    elif event_name == "schedule":
+        # Weekly safety net: everything on GitHub's machines, nothing published.
+        result = selection({"full"}, reason="weekly-full-check")
     elif event_name == "workflow_dispatch":
         # Platform preparation always retests the exact SHA completely. Manual
         # verification also takes the safe full path; no operator path override.
@@ -364,6 +418,19 @@ def plan(event_name: str, event: dict, head: str, ref: str, root: Path) -> dict:
             # Missing history, unreadable or malformed paths must never produce
             # an empty successful docs-only run. No raw paths/errors are logged.
             result = selection({"full"}, reason="diff-unavailable-requires-full")
+        if event_name == "pull_request" and result["reason"] not in FULL_RETEST_REASONS and any(
+            result[gate] for gate in GATES
+        ):
+            pull = event.get("pull_request") or {}
+            # Bots (Dependabot, Renovate) never post local CI; GitHub tests them.
+            bot = (pull.get("user") or {}).get("type") == "Bot"
+            labels = {(label or {}).get("name") for label in pull.get("labels") or ()}
+            if tested_locally((pull.get("head") or {}).get("sha"), wait=0 if bot else LOCAL_CI_WAIT_SECONDS):
+                result.update({gate: False for gate in GATES}, tested_locally=True)
+            elif not bot and GITHUB_TESTS_LABEL not in labels:
+                # Tests run locally (tools/local_ci.sh), not on GitHub's machines.
+                raise ValueError("local_ci_required: run tools/local_ci.sh and push again "
+                                 "(or add the ci:github label and re-run)")
     if event_name == 'push' and ref == 'refs/heads/main':
         try:
             baseline = staging_platform_baseline(root, head)

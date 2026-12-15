@@ -11,7 +11,8 @@ from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse
 
 from .google_chat import ChatError, GoogleChatClient
-from . import inky_fix_guide, llm_tracing, story_chat_advice, story_chat_undo
+from . import inky_fix_guide, llm_tracing, story_chat_advice, story_chat_claim
+from . import story_chat_undo
 from .repository import Conflict
 from .story_chat_photos import shown, with_photos
 from .story_chat import (
@@ -536,35 +537,49 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
             _fail("story_chat_invalid", 422, field="text", max=most)
         return turn_id, text.strip(), inky, is_script, body.get("photos")
 
+    def answer(principal, turn_id, row, messages):
+        result = view(row, principal)
+        messages = present_messages(messages, row["payload"])
+        assistant = next(m for m in messages if m["role"] == "assistant")
+        return {
+            **result,
+            "turn": {
+                "turn_id": turn_id,
+                "messages": messages,
+                "changes": assistant.get("changes", []),
+                "proposal": assistant.get("proposal"),
+                "chips": assistant.get("chips", []),
+            },
+        }
+
     def run_turn(principal, project_id, turn, progress=None):
-        turn_id, text, inky, is_script, photo_ids = turn
-
-        def answer(row, messages):
-            result = view(row, principal)
-            messages = present_messages(messages, row["payload"])
-            assistant = next(m for m in messages if m["role"] == "assistant")
-            return {
-                **result,
-                "turn": {
-                    "turn_id": turn_id,
-                    "messages": messages,
-                    "changes": assistant.get("changes", []),
-                    "proposal": assistant.get("proposal"),
-                    "chips": assistant.get("chips", []),
-                },
-            }
-
+        turn_id, inky = turn[0], turn[2]
         row = (
             ensure_inky_chat(principal, project_id)
             if inky is not None
             else read(principal, project_id, "projects:write")
         )
+        # A replayed turn returns what was stored and never calls the model twice.
+        prior = stored_turn(chat_of(row["payload"]), turn_id)
+        if prior:
+            return answer(principal, turn_id, row, prior)
+        # While the model writes, the turn id is claimed: a resend or a second tab gets
+        # a retryable 409 story_chat_turn_in_progress, not a second model call (#1186).
+        token = story_chat_claim.claim(app, principal, project_id, turn_id)
+        try:
+            # Read again under the claim: the request that held it may have just stored.
+            row = read(principal, project_id, "projects:write")
+            prior = stored_turn(chat_of(row["payload"]), turn_id)
+            if prior:
+                return answer(principal, turn_id, row, prior)
+            return new_turn(principal, project_id, turn, row, progress)
+        finally:
+            story_chat_claim.release(app, principal, project_id, turn_id, token)
+
+    def new_turn(principal, project_id, turn, row, progress):
+        turn_id, text, inky, is_script, photo_ids = turn
         chat = chat_of(row["payload"])
         seen, seen_version = snapshot(row["payload"]), row["version"]
-        # A replayed turn returns what was stored and never calls the model twice.
-        prior = stored_turn(chat, turn_id)
-        if prior:
-            return answer(row, prior)
         if chat.get("turns", 0) >= MAX_TURNS:
             _fail("story_chat_turn_limit", 429, max_turns=MAX_TURNS)
         note = ""
@@ -634,11 +649,17 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
                     "json_mode": True,
                     "thinking": THINKING,
                 }
-                from .story_chat_stream import planned
+                from .story_chat_stream import TURN_SECONDS, planned
 
                 size = {"max_actions": MAX_SCRIPT_ACTIONS} if is_script else {}
                 plan = planned(
-                    client, call, options, progress, lambda text: _parse(text, **size)
+                    client,
+                    call,
+                    options,
+                    progress,
+                    lambda text: _parse(text, **size),
+                    # One limit for the whole model phase, both attempts (#1186).
+                    deadline=time.monotonic() + TURN_SECONDS,
                 )
             except ChatError as error:
                 # Nothing was written; the person can simply send again.
@@ -665,7 +686,7 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
             chat = story_chat_advice.turn_chat(chat_of(project), text)
             prior = stored_turn(chat, turn_id)
             if prior:
-                return answer(row, prior)
+                return answer(principal, turn_id, row, prior)
             try:
                 actions, changes, proposal, touched = apply_plan(
                     project, chat, plan, model_fresh=version == seen_version
@@ -747,7 +768,9 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
                     reason=str(error)[:300],
                 )
             row = read(principal, project_id)
-            return answer(row, stored_turn(chat_of(row["payload"]), turn_id))
+            return answer(
+                principal, turn_id, row, stored_turn(chat_of(row["payload"]), turn_id)
+            )
         _fail("document_version_conflict", 409, nothing_written=True)
 
     @app.post("/v1/story-chats/{project_id}/images")
@@ -802,7 +825,12 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
 
         from .credits import CreditError
         from .guided import receipts
-        from .story_chat_images import RELEASE_REASON, input_hash, older_settings_in_use
+        from .story_chat_images import (
+            RELEASE_REASON,
+            attach_deadline,
+            input_hash,
+            older_settings_in_use,
+        )
 
         def credit_fail(error):
             _fail(error.code, error.status, **getattr(error, "data", {}))
@@ -920,7 +948,7 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
 
         # The original request's charging decision is final: a request that started while
         # charging was off is never charged later, and a charged one is always settled.
-        held = None
+        held, deadline = None, attach_deadline(app.state.repository)
         if (
             original is not None
             and original["charged"]
@@ -962,14 +990,18 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
                 pass  # never in the way of this picture or its credit hold
 
         def release(reason):
+            """True when nothing is charged for this request: no hold, or it is released."""
             # Only the request that created the hold may release it.
-            if held is None or not held["created"]:
-                return
+            if held is None:
+                return True
+            if not held["created"]:
+                return False
             try:
                 charges.release(scope, reference, binding, reason)
             except CreditError:
                 # An unconfirmed attachment outcome keeps the hold for receipt recovery.
-                pass
+                return False
+            return True
 
         if holder["image"] is None:
             holder["image"] = configured_image_client(settings)
@@ -1087,6 +1119,12 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
                 _fail(error.code, error.status, nothing_charged=True)
             raise
         image_id = "image-" + request_id
+        # Checked inside the attach transaction, under the lock recovery takes: a
+        # charged picture never lands after its deadline or after its hold ended.
+        # A billing without attach_guard fails here, never attaches unfenced.
+        guard = (
+            None if held is None else charges.attach_guard(scope, reference, deadline)
+        )
         for _attempt in range(PICTURE_COMMIT_TRIES):
             row = read(principal, project_id, "projects:write")
             project = row["payload"]
@@ -1126,6 +1164,17 @@ def register_story_chat_routes(app, *, client=None, image_client=None, billing=N
                     },
                     # The immutable edit receipt is the attachment proof capture verifies.
                     attach_key,
+                    guard=guard,
+                )
+            except CreditError as error:
+                if error.code != "credit_attach_closed":
+                    _fail("story_chat_image_outcome_unconfirmed", 502)
+                # Too late: recovery may settle this hold, so never deliver it.
+                released = release("stale_unattached")
+                _fail(
+                    "image_upstream_timeout",
+                    504,
+                    **({"nothing_charged": True} if released else {}),
                 )
             except Conflict as error:
                 if str(error) != "document_version_conflict":

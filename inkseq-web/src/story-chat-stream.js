@@ -120,16 +120,24 @@ async function streamOrPlain(api, turns, post, options) {
   }
 }
 
-// The original worker can outlive the connection and our read-only wait. A stored turn can
-// be recovered, but the same id does not prevent a second model call while it is in flight.
+// The server holds a turn id while its model call runs (h3-studio#1186) and answers a second
+// send of it with this code. That turn is still coming: read for it, never send it again.
+export const IN_PROGRESS_WAIT_MS = 420000;
+const inProgress = (failure) =>
+  failure?.status === 409 && failure?.detail?.detail?.code === 'story_chat_turn_in_progress';
+
+// The original worker can outlive the connection and our read-only wait. A stored turn is
+// recovered by reading; the server refuses a second model call for an id still in flight.
 export async function sendTurn(api, chatPath, body, options = {}) {
   const post = { method: 'POST', body, timeoutMs: TURN_TIMEOUT_MS };
-  const deadline = (options.now || Date.now)() + TURN_TIMEOUT_MS;
+  const now = options.now || Date.now;
+  let deadline = now() + TURN_TIMEOUT_MS;
   let value;
   try {
     value = await streamOrPlain(api, chatPath + '/turns', post, options);
   } catch (failure) {
-    if (failure?.status) throw failure;
+    if (inProgress(failure)) deadline = now() + IN_PROGRESS_WAIT_MS;
+    else if (failure?.status) throw failure;
     value = DROPPED;
   }
   if (value === DROPPED) value = await storedTurn(api, chatPath, body.turn_id, deadline, options);

@@ -40,6 +40,7 @@ class SpeechRequest:
         self.attach_key = "speech-v1:attach:" + body.request_id
         self.public = public_input(body, text)
         self.binding, self.held, self.charged = None, None, False
+        self.deadline = None
 
     def read(self):
         return self.app.state.authorized_project(
@@ -259,6 +260,8 @@ class SpeechRequest:
         else:
             fail("document_version_conflict", 409, nothing_charged=True)
         if charged:
+            # The ledger clock, the same one recovery measures the hold's age on.
+            self.deadline = self.repo.clock() + service_credits.ATTACH_DEADLINE_SECONDS
             self.held = self.money(service_credits.service_hold)
             if self.held is None:
                 fail("speech_outcome_unconfirmed")
@@ -315,6 +318,15 @@ class SpeechRequest:
         )
 
     def attach(self, asset_id, title, provenance):
+        # Checked inside the attach transaction, under the lock recovery takes: a
+        # charged clip never lands after its deadline or after its hold ended.
+        guard = (
+            None
+            if self.deadline is None
+            else service_credits.attach_guard(
+                self.repo, self.scope, self.reference, self.deadline, service="speech"
+            )
+        )
         for _ in range(3):
             try:
                 row = self.read()
@@ -339,6 +351,17 @@ class SpeechRequest:
                     },
                     self.attach_key,
                     receipt_channel="speech",
+                    guard=guard,
+                )
+            except credits.CreditError as error:
+                if error.code != "credit_attach_closed":
+                    fail("speech_outcome_unconfirmed")
+                # Too late: recovery may settle this hold, so never deliver it.
+                released = self.release("stale_unattached")
+                fail(
+                    "speech_store_failed",
+                    502,
+                    **({"nothing_charged": True} if released else {}),
                 )
             except (ValueError, NotFound) as error:
                 return self.refused_attachment(

@@ -300,6 +300,8 @@ _NUMBER_CONTROLS = {
 _WORKER_CODES = frozenset(
     {
         'submission_rejected',
+        'hosted_submission_not_found',
+        'hosted_submission_never_accepted',
         'upstream_generation_failed',
         'worker_preparation_not_ready',
         'worker_preparation_failed',

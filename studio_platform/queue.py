@@ -50,6 +50,13 @@ class Claim:
     lease: Lease
 
 
+def _patched(job, patch):
+    """Values that merge `patch` into a job's result; nothing when there is none."""
+    if not patch:
+        return {}
+    return {"result": {**(job["result"] or {}), **patch}}
+
+
 class TaskQueue:
     def __init__(self, repository):
         self.repository = repository
@@ -447,8 +454,11 @@ class TaskQueue:
                 lease.job_id, lease.attempt_id, lease.worker_id, lease.fence, expires
             )
 
-    def release(self, lease, *, retry_after_s=5, error_code=None):
-        """Yield a running/reconciliation/collection lease without regenerating."""
+    def release(self, lease, *, retry_after_s=5, error_code=None, result_patch=None):
+        """Yield a running/reconciliation/collection lease without regenerating.
+
+        result_patch: internal reconcile notes merged into the job result.
+        """
         if not math.isfinite(retry_after_s) or not 0 <= retry_after_s <= 86400:
             raise ValueError("invalid_retry_delay")
         if error_code is not None:
@@ -473,6 +483,7 @@ class TaskQueue:
                     not_before=repo.clock() + retry_after_s,
                     error_code=error_code,
                     updated_at=repo.clock(),
+                    **_patched(job, result_patch),
                 )
             )
             repo._dispatch_wakeup(connection, lease.job_id)
@@ -558,8 +569,9 @@ class TaskQueue:
         )
 
     def mark_submission_unknown(
-        self, lease, *, error_code="submission_response_unknown"
+        self, lease, *, error_code="submission_response_unknown", result_patch=None
     ):
+        """result_patch: internal reconcile notes merged into the job result."""
         identifier(error_code)
         repo = self.repository
         with repo.transaction() as connection:
@@ -584,6 +596,7 @@ class TaskQueue:
                     lease_worker_id=None,
                     lease_expires_at=None,
                     updated_at=repo.clock(),
+                    **_patched(job, result_patch),
                 )
             )
             connection.execute(

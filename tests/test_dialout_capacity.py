@@ -544,3 +544,20 @@ class LanePriceTests(unittest.TestCase):
         self.assertEqual(routed.lane_price("modal-dialout"), 4_800_000)
         self.assertIsNone(routed.lane_price("runpod"))
         self.assertIsNone(routed.lane_price("lium"))
+
+    def test_only_serverless_lanes_get_the_short_idle_hold(self):
+        from studio_platform.dialout_capacity import (
+            SERVERLESS_IDLE_SECONDS,
+            RoutedClient,
+        )
+
+        lane = SimpleNamespace(
+            backend="runpod-serverless", config={"hourly_microusd": 1_790_000}
+        )
+        routed = RoutedClient(SimpleNamespace(), lane)
+        self.assertEqual(
+            routed.lane_idle_seconds("runpod-serverless"), SERVERLESS_IDLE_SECONDS
+        )
+        self.assertLess(SERVERLESS_IDLE_SECONDS, 600)
+        self.assertIsNone(routed.lane_idle_seconds("runpod"))
+        self.assertIsNone(routed.lane_idle_seconds("lium"))
