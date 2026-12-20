@@ -1,6 +1,6 @@
 # CPU dependency resolver and reproducible runtime base; no model or GPU runs.
 # Pin observed official amd64 Python3.11.14 image, not mutable latest/tag content.
-FROM python@sha256:407a8b2eb662a33acd1b0fc0363920e8446d8e647393177f137e0d5b6980565f
+FROM python@sha256:0f36e2be713cc9740668084fb1313a5bf7020eb9d5af26006026c5234b4fe5b6
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
 RUN apt-get update && apt-get install --no-install-recommends -y \
     ffmpeg libgl1 libglib2.0-0 libsndfile1 libportaudio2 cmake ninja-build \
