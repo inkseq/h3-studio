@@ -1,5 +1,5 @@
 # CPU dstack server only. The accepted native GPU images/bundles are untouched.
-ARG DSTACK_SERVER_IMAGE=dstackai/dstack:0.22.5@sha256:8dc2c8a5ee348789b1ed1621bc75b31c156adf31d849fded29508cfc21b279e4
+ARG DSTACK_SERVER_IMAGE=dstackai/dstack:0.22.14@sha256:95a91e40b21829af22b9d223d56e6cc32f31555c52ab952e028cb4bbe474676b
 FROM ${DSTACK_SERVER_IMAGE}
 ARG SOURCE_COMMIT
 LABEL org.opencontainers.image.revision=${SOURCE_COMMIT} role=sixnine-dstack
